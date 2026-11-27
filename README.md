@@ -4,14 +4,23 @@ RunRelay 让你在 macOS 或 Linux 上编辑 Git 项目，在另一台 Linux 服
 
 ## 安装和连接
 
-客户端需要 Python 3.8+、Git、OpenSSH 和 rsync。Linux 服务器需要 SSH 服务端、Bash、rsync、nohup、GNU stat/dd 和可读的 Linux procfs。两端的 rsync 均须支持 `--from0` 和 `--copy-dest`。下列安装命令可从解压后的发布目录或本仓库根目录执行。
+在办公网的 Mac 或 Linux 客户端运行安装命令。安装器需要 Python 3.8+，默认将 CLI 写入 `~/.local/bin/runrelay`。重复运行同一命令即可升级，无需 sudo。
 
-```bash
-mkdir -p "$HOME/.local/bin"
-install -m 755 runrelay "$HOME/.local/bin/runrelay"
-export PATH="$HOME/.local/bin:$PATH"
-runrelay --version
+**公开仓库**可直接通过 curl 安装：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jiweibo/RunRelay/main/install.sh | sh
 ```
+
+**私有仓库**需要有本仓库 Contents 读取权限的 GitHub 凭据。先在本机导出 `GH_TOKEN`（已登录 GitHub CLI 时可用 `export GH_TOKEN="$(gh auth token)"`），再运行：
+
+```sh
+curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github.raw+json' https://api.github.com/repos/jiweibo/RunRelay/contents/install.sh | sh
+```
+
+如果安装器提示设置 PATH，执行它打印的 export 命令，并用 `runrelay --version` 验证。需要在新终端也生效时，可将该命令加入自己的 shell 配置。可在安装前导出 `RUNRELAY_INSTALL_DIR` 自定义安装目录，或导出 `RUNRELAY_REF` 选择 CLI 的 Git 提交或分支（默认 main）。安装器校验下载的文件并试运行版本命令，成功后原子替换旧程序。离线安装仍可在解压后的源码目录运行 `mkdir -p "$HOME/.local/bin" && install -m 755 runrelay "$HOME/.local/bin/runrelay"`。
+
+执行远端任务时，客户端还需要 Git、OpenSSH 和 rsync。Linux 服务器需要 SSH 服务端、Bash、rsync、nohup、GNU stat/dd 和可读的 Linux procfs。两端的 rsync 均须支持 `--from0` 和 `--copy-dest`。
 
 在客户端的 `~/.ssh/config` 配置自己的主机别名，例如 `build-box`。首次手动连接并核对主机指纹，密钥有口令时先通过 ssh-agent 加载。确认可以免交互登录后，使用同一别名注册目标，供多个项目复用。
 

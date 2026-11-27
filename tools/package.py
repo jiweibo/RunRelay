@@ -20,7 +20,7 @@ def main():
         parser.error(f"Expected release version v0.1.xxx, got {version!r}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     archive = args.output_dir / f"runrelay-{version}.zip"
-    sources = [root / name for name in ("runrelay", "README.md",
+    sources = [root / name for name in ("runrelay", "install.sh", "README.md",
                                         "runrelay.json.example", "tools/package.py")]
     for pattern in ("examples/*/README.md", "examples/*/runrelay.json", "examples/*/*.sh",
                     "examples/*/*.sql", "examples/*/*.py", "tests/*.py", "tests/*.sh",
