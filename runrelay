@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""RunRelay runs project tasks on a Linux host over SSH and brings diagnostics back."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import tempfile
+import shlex
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+
+
+VERSION = "v0.1.002"
+
+
+def ssh_argv(host, script):
+    return ["ssh", "-oBatchMode=yes", "-oConnectTimeout=15", "-oServerAliveInterval=15",
+            "-oServerAliveCountMax=3", host, script]
+
+
+def ssh(host, script, **kwargs):
+    return subprocess.run(ssh_argv(host, script), check=True, **kwargs)
+
+
+def manifest(root, includes):
+    raw = subprocess.check_output(["git", "ls-files", "-z", "--cached",
+                                   "--others", "--exclude-standard", "--", *includes], cwd=root)
+    paths = []
+    for entry in sorted(set(raw.split(b"\0")) - {b""}):
+        path = root / os.fsdecode(entry)
+        if path.is_symlink() or path.is_file():
+            paths.append(entry)
+        elif path.exists():
+            raise ValueError("Unsupported source (possibly a submodule): " + str(path))
+    if not paths:
+        raise ValueError("No project files matched include")
+    return b"\0".join(paths) + b"\0"
+
+
+def safe_name(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
+        raise ValueError(f"Invalid name (expected letters, digits, dots, underscores or hyphens): {value!r}")
+    return value
+
+
+def target_path(name, *, existing=False):
+    directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    filename = safe_name(name) + ".json"
+    current = directory / "runrelay" / "targets" / filename
+    legacy = directory / "agent-remote" / "targets" / filename
+    if existing and not current.exists() and legacy.is_file():
+        return legacy
+    return current
+
+
+def create_file(path, content):
+    # Link a completed file into place atomically, without replacing existing work.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(content)
+            tmp.flush()
+            os.link(tmp_path, path)
+        finally:
+            tmp_path.unlink()
+
+
+def write_config(path, data):
+    create_file(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
+    print(path)
+
+
+def env_exports(env, venv):
+    if not isinstance(env, dict):
+        raise ValueError("env must be a JSON object")
+    lines = []
+    for key, value in env.items():
+        if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", key)
+                or not isinstance(value, str) or "\0" in value):
+            raise ValueError(f"Invalid environment variable: {key!r}")
+        lines.append(f"export {key}={shlex.quote(value)}")
+    if venv:
+        if not isinstance(venv, str) or not venv.startswith("/"):
+            raise ValueError("venv must be an absolute Linux path")
+        lines.extend([f"export VIRTUAL_ENV={shlex.quote(venv)}",
+                      'export PATH="$VIRTUAL_ENV/bin:$PATH"'])
+    return lines
+
+
+def task_command(tasks, name, files, exports):
+    if not isinstance(tasks, dict) or name not in tasks:
+        raise ValueError(f"Unknown task: {name}")
+    spec = tasks[name]
+    if isinstance(spec, str):
+        spec = {"command": spec}
+    if not isinstance(spec, dict):
+        raise ValueError(f"Task {name}: expected a shell command or task object")
+    unknown = spec.keys() - {"command", "cwd", "env"}
+    if unknown:
+        raise ValueError(f"Task {name}: unknown fields: {', '.join(sorted(unknown))}")
+    command = spec.get("command")
+    if isinstance(command, list):
+        if (not command or not all(isinstance(arg, str) and "\0" not in arg for arg in command)
+                or not command[0]):
+            raise ValueError(f"Task {name}: command must contain a program and string arguments")
+        # 'command --' also prevents the first word being parsed as a shell assignment.
+        command = "command -- " + shlex.join(command)
+    if not isinstance(command, str) or not command.strip() or "\0" in command:
+        raise ValueError(f"Task {name}: expected a nonempty command")
+    cwd = spec.get("cwd", ".")
+    if not isinstance(cwd, str) or not cwd or "\0" in cwd:
+        raise ValueError(f"Task {name}: invalid cwd")
+    directory = Path(cwd)
+    if directory.is_absolute() or ".." in directory.parts:
+        raise ValueError(f"Task {name}: cwd must be relative to the project snapshot")
+    lines = [*exports, *env_exports(spec.get("env", {}), None)]
+    if directory != Path("."):
+        prefix = os.fsencode(directory.as_posix() + "/")
+        if not any(entry.startswith(prefix) for entry in files.split(b"\0")):
+            raise ValueError(f"Task {name}: no uploaded files in cwd {cwd!r}; check include")
+        lines.append("cd -- " + shlex.quote("./" + directory.as_posix()) + " || exit 125")
+    return "\n".join([*lines, command])
+
+
+def init_project(args, path):
+    if path.exists():
+        raise ValueError(f"Configuration already exists: {path}")
+    root = path.parent
+    subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
+                   stdout=subprocess.DEVNULL, check=True)
+    target = safe_name(args.target)
+    project = safe_name(args.project or root.name)
+    includes = list(args.include)
+    name = safe_name(args.name)
+    command = args.command
+    if args.script is not None:
+        script = (root / args.script).resolve()
+        rel = script.relative_to(root).as_posix()
+        if not script.is_file():
+            raise ValueError(f"Script not found: {script}")
+        includes.append(":(literal)" + rel)
+        command = ["bash", "--", os.path.relpath(script, root / args.cwd)]
+    if not includes:
+        raise ValueError("init --command requires --include for the files to upload")
+    files = manifest(root, includes)
+    if args.script is not None and os.fsencode(rel) not in files.split(b"\0"):
+        raise ValueError(f"Script is outside the Git manifest: {rel}")
+    tasks = {name: {"command": command, "cwd": args.cwd,
+                    "env": dict(item.split("=", 1) for item in args.env)}}
+    task_command(tasks, name, files, [])
+    write_config(path, {"project": project, "target": target,
+                        "include": includes, "tasks": tasks})
+
+
+# Fields after the last ") " in /proc/PID/stat start at field 3 (state).
+# The process name in parentheses may contain spaces and closing parentheses.
+PROC_STAT = r'''
+proc_fields() {
+    local record
+    record=$(<"/proc/$1/stat") || return 1
+    read -ra fields <<< "${record##*) }"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]]
+}
+'''
+
+RUNNER_ID = PROC_STAT + r'''
+if ! { read -r boot < /proc/sys/kernel/random/boot_id && proc_fields "$$" &&
+       printf '%s %s %s\n' "$boot" "$$" "${fields[19]}" >runner.id.tmp &&
+       mv runner.id.tmp runner.id; }; then
+    echo "Cannot record Linux runner identity" >&2
+    printf '125\n' >exit.tmp && mv exit.tmp exit
+    exit 125
+fi
+'''
+
+REMOTE_STATE = PROC_STAT + r'''
+runner_state() {
+    local boot pid ticks current state=unknown
+    local -a fields
+    if [[ ! -f exit && -f runner.id ]] &&
+       read -r boot pid ticks <runner.id &&
+       [[ $boot =~ ^[a-f0-9-]{36}$ && $pid =~ ^[1-9][0-9]*$ && $ticks =~ ^[0-9]+$ ]] &&
+       read -r current < /proc/sys/kernel/random/boot_id; then
+        if [[ $current != "$boot" || ! -d /proc/$pid ]]; then
+            state=interrupted
+        elif proc_fields "$pid" 2>/dev/null; then
+            if [[ ${fields[19]} != "$ticks" || ${fields[0]} == [ZXx] ]]; then
+                state=interrupted
+            else
+                state=running
+            fi
+        elif [[ ! -d /proc/$pid ]]; then
+            state=interrupted
+        fi
+    fi
+    # The runner may exit and publish its code while we inspect procfs.
+    if [[ -f exit ]]; then cat exit; else printf '%s\n' "$state"; fi
+}
+'''
+
+
+def inside_run(run, command):
+    # A read-only fallback keeps pre-rename runs accessible by their original ID.
+    legacy = run.replace(".runrelay/", ".agent-remote/", 1)
+    return (f"if test -d {shlex.quote(run)}; then cd {shlex.quote(run)}; "
+            f"else cd {shlex.quote(legacy)}; fi && {command}")
+
+
+def validate_state(state):
+    if state in ("running", "interrupted", "unknown") or (
+            re.fullmatch(r"[0-9]{1,3}", state) and int(state) <= 255):
+        return state
+    raise ValueError(f"Invalid remote task state: {state!r}")
+
+
+# Each record has an ASCII header followed by exactly the announced byte count.
+# Capture lengths before reading so appends to a live log cannot swallow the
+# next record. Keep filenames and auxiliary log sizes independent of task output.
+FETCH_SCRIPT = REMOTE_STATE + r'''
+set -eu
+emit() {
+    local path=$1 limit=$2 total bytes
+    [[ ! -L "$path" && -f "$path" ]] || return 0
+    total=$(stat -c %s -- "$path")
+    bytes=$total
+    if (( limit > 0 && total > limit )); then bytes=$limit; fi
+    printf 'FILE %s %d %d\n' "$path" "$bytes" "$total"
+    dd if="$path" bs=65536 iflag=skip_bytes,count_bytes \
+        skip="$((total-bytes))" count="$bytes" status=none
+}
+# Read completion first. If present, the runner has already closed output.log.
+state=$(runner_state)
+printf 'STATE %s\n' "$state"
+if [[ $state =~ ^[0-9]+$ ]]; then emit exit 64; fi
+emit metadata.json 65536
+emit output.log 0
+export LC_ALL=C
+if [[ -d diagnostics && ! -L diagnostics ]]; then
+    count=0
+    for file in diagnostics/*; do
+        [[ -f "$file" && ! -L "$file" ]] || continue
+        [[ ${file#diagnostics/} =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || continue
+        emit "$file" 1048576
+        count=$((count+1))
+        if (( count == 12 )); then break; fi
+    done
+fi
+printf 'END\n'
+'''
+
+
+def unpack_diagnostics(stream, dest):
+    record = stream.readline(32)
+    match = re.fullmatch(rb"STATE ([0-9a-z]+)\n", record)
+    if not match:
+        raise ValueError("Missing remote state in diagnostics response")
+    state = validate_state(match[1].decode("ascii"))
+    lengths = {}
+    auxiliary_count = 0
+    while True:
+        header = stream.readline(256)
+        if header == b"END\n" and not stream.read(1):
+            return state, lengths
+        match = re.fullmatch(rb"FILE (\S+) ([0-9]{1,20}) ([0-9]{1,20})\n", header)
+        if not match:
+            raise ValueError("Invalid or incomplete diagnostics response")
+        name = match[1].decode("ascii")
+        length, total = int(match[2]), int(match[3])
+        if name in ("exit", "metadata.json", "output.log"):
+            cap = {"exit": 64, "metadata.json": 65536, "output.log": total}[name]
+        elif re.fullmatch(r"diagnostics/[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+            auxiliary_count += 1
+            if auxiliary_count > 12:
+                raise ValueError("Too many diagnostic files")
+            cap = 1024 * 1024
+        else:
+            raise ValueError(f"Unexpected diagnostic filename: {name}")
+        if name in lengths or length != min(cap, total):
+            raise ValueError(f"Invalid diagnostic record: {name}")
+        path = dest / name
+        path.parent.mkdir(exist_ok=True)
+        remaining = length
+        with path.open("xb") as logfile:
+            while remaining:
+                block = stream.read(min(remaining, 1024 * 1024))
+                if not block:
+                    raise ValueError(f"Incomplete download: {name}")
+                logfile.write(block)
+                remaining -= len(block)
+        lengths[name] = {"file_bytes": total, "saved_bytes": length}
+
+
+def fetch_run(host, project, rid, output=None):
+    """Return a new diagnostics snapshot directory; publish only on success."""
+    if output is None:
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        output = cache / "runrelay" / host / project
+    parent = Path(output).expanduser().resolve()
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{rid}-", dir=parent))
+    run = f".runrelay/{project}/{rid}"
+    try:
+        command = inside_run(run, "bash -c " + shlex.quote(FETCH_SCRIPT))
+        with subprocess.Popen(ssh_argv(host, command), stdout=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL) as connection:
+            try:
+                state, files = unpack_diagnostics(connection.stdout, stage)
+                status = connection.wait()
+                if status:
+                    raise ValueError(f"Could not fetch {rid} from {host} (SSH command exit {status})")
+            finally:
+                # The reader can fail before the writer finishes (e.g. a full local disk).
+                # Stop this SSH transfer before Popen waits on an unread pipe.
+                if connection.poll() is None:
+                    connection.kill()
+        exit_code = None
+        if state.isdigit():
+            if "exit" not in files or (stage / "exit").read_bytes().strip() != state.encode("ascii"):
+                raise ValueError("Inconsistent exit code in remote diagnostics")
+            exit_code = int(state)
+            state = "failed" if exit_code else "succeeded"
+        report = {"run_id": rid, "host": host, "project": project, "state": state,
+                  "exit_code": exit_code, "files": files}
+        (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        published = parent / stage.name[1:]
+        stage.rename(published)
+        return published
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+@contextmanager
+def submission_step(stage, host, rid):
+    try:
+        yield
+    except (OSError, subprocess.CalledProcessError) as error:
+        # SSH and rsync already print the original diagnostic to stderr.
+        detail = f"exit {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else str(error)
+        raise ValueError(f"{stage} failed on {host} ({detail}), run {rid}") from error
+
+
+def submit(root, files, host, project, task_name, command):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    rid = now.strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(5)
+    base = ".runrelay/" + project
+    run = base + "/" + rid
+    print(rid, flush=True)
+    with submission_step("SSH preparation; no task launched", host, rid):
+        prepare = (f"umask 077 && mkdir -p {base} && mkdir {run} && mkdir {run}/src && "
+                   f"if test -f {base}/latest; then cat {base}/latest; fi")
+        basis = ssh(host, prepare, stdout=subprocess.PIPE, text=True).stdout.strip()
+    extra = ["--copy-dest=../../" + basis + "/src"] if valid_id(basis) else []
+    with submission_step("Source upload; no task launched", host, rid):
+        subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *extra,
+                        "-e", "ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=15 -oServerAliveCountMax=3",
+                        "./", host + ":" + run + "/src/"], cwd=root, input=files, check=True)
+    metadata = json.dumps({"run_id": rid, "task": task_name, "submitted_at": now.isoformat(),
+                           "client_version": VERSION})
+    wrapper = ('cd "$(dirname "$0")" || exit 125\n' + RUNNER_ID +
+               'export RUNRELAY_DIAGNOSTICS_DIR="$PWD/diagnostics"\n'
+               '(mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" && cd src && bash -c ' + shlex.quote(command) + ')\n'
+               'rc=$?\nprintf "%s\\n" "$rc" >exit.tmp && mv exit.tmp exit\n')
+    with submission_step("Launch acknowledgement; check status before retrying", host, rid):
+        # Acknowledge only after the worker has published its identity or an exit code.
+        launch = (f"umask 077 && cat >{run}/runner && printf '%s\\n' {shlex.quote(metadata)} >{run}/metadata.json "
+                  f"&& echo {rid} >{run}/latest.tmp && mv {run}/latest.tmp {base}/latest || exit 1\n"
+                  f"nohup bash {run}/runner </dev/null >{run}/output.log 2>&1 &\n"
+                  f"pid=$!; i=0; while ! test -f {run}/runner.id && ! test -f {run}/exit; do "
+                  'kill -0 "$pid" 2>/dev/null && test "$i" -lt 100 || break; '
+                  f'sleep 0.1; i=$((i+1)); done; test -f {run}/runner.id || test -f {run}/exit')
+        ssh(host, launch, input=wrapper.encode())
+    return rid
+
+
+def read_state(host, run, timeout=None):
+    command = inside_run(run, "bash -c " + shlex.quote(REMOTE_STATE + "\nrunner_state"))
+    state = ssh(host, command, stdout=subprocess.PIPE, text=True, timeout=timeout).stdout.strip()
+    return validate_state(state)
+
+
+def wait_for_task(host, project, rid, output, timeout):
+    deadline = time.monotonic() + timeout if timeout else None
+    interval = 1
+    timeout_message = f"Wait timed out; resume with wait {rid} on the same target."
+    while True:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise ValueError(timeout_message)
+        try:
+            state = read_state(host, ".runrelay/" + project + "/" + rid, remaining)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(timeout_message) from error
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError(f"Cannot read remote status from {host}. Resume with wait {rid} on the same target.") from error
+        if state != "running":
+            break
+        delay = interval if deadline is None else min(interval, max(0, deadline - time.monotonic()))
+        time.sleep(delay)
+        interval = min(interval * 2, 15)
+    if state.isdigit():
+        code = int(state)
+        print(f"Remote task {rid} exited with code {code}.", file=sys.stderr)
+    else:
+        code = 125
+        print(f"Remote runner state: {state}. No recorded task exit code. "
+              f"Check this run on {host} before resubmitting.", file=sys.stderr)
+    if code:
+        try:
+            directory = fetch_run(host, project, rid, output)
+            print(f"Diagnostics: {directory}", file=sys.stderr)
+            log = directory / "output.log"
+            if log.is_file():
+                with log.open("rb") as stream:
+                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 16384))
+                    tail = stream.read().decode("utf-8", errors="replace").splitlines()[-30:]
+                if tail:
+                    print("\n".join(tail), file=sys.stderr)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"Diagnostic download failed: {error}. Retry fetch {rid} on the same target.", file=sys.stderr)
+    return code
+
+
+def check_remote_capabilities(host, exports, venv):
+    for tool in ("ssh", "rsync"):
+        if not shutil.which(tool):
+            raise ValueError(f"Install {tool} locally and make it available on PATH.")
+    # Exercise the same file-list and snapshot options with no input or writes.
+    probe = ["rsync", "-azcn", "--from0", "--files-from=-", "--copy-dest=.", "./", "./"]
+    if subprocess.run(probe, stdin=subprocess.DEVNULL).returncode:
+        raise ValueError("Local rsync failed the --from0/--copy-dest dry run. "
+                         "Install a compatible rsync and put it first on PATH.")
+    # SSH runs transfer, runner and log retrieval tools in the login environment.
+    # The target's env/venv applies only inside the task process.
+    checks = [
+        "set -e",
+        'for t in bash rsync nohup stat dd; do command -v "$t" >/dev/null || '
+        '{ echo "Install remote $t on the SSH login PATH." >&2; exit 1; }; done',
+        shlex.join(probe) + ' </dev/null || { echo "Remote rsync failed the --from0/--copy-dest dry run. '
+        'Install a compatible rsync on the SSH login PATH." >&2; exit 1; }',
+        'test "$(stat -c %s -- /dev/null)" = 0 || { echo "Remote diagnostics need GNU stat -c %s. '
+        'Install GNU coreutils on the SSH login PATH." >&2; exit 1; }',
+        'test "$(printf abc | dd bs=65536 iflag=skip_bytes,count_bytes skip=1 count=1 status=none)" = b || '
+        '{ echo "Remote diagnostics need GNU dd with skip_bytes, count_bytes and status=none. '
+        'Install GNU coreutils on the SSH login PATH." >&2; exit 1; }',
+        'test -r /proc/sys/kernel/random/boot_id && test -r /proc/$$/stat || '
+        '{ echo "Remote runner tracking needs Linux procfs. Check read access to boot_id and process stat." >&2; exit 1; }',
+    ]
+    if venv:
+        checks.extend([*exports, 'test -x "$VIRTUAL_ENV/bin/python" || '
+                       '{ echo "Invalid venv: $VIRTUAL_ENV" >&2; exit 1; }'])
+    try:
+        ssh(host, "\n".join(checks))
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 255:
+            raise ValueError(f"SSH to {host} failed. Check the SSH alias and BatchMode login.") from error
+        raise ValueError(f"Remote capability check failed on {host} (exit {error.returncode}).") from error
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--config", help="project configuration (default: runrelay.json)")
+    parser.add_argument("--target", help="override the project target for this invocation")
+    subs = parser.add_subparsers(dest="action", required=True)
+    register = subs.add_parser("add-target", help="save a reusable Linux environment on this Mac")
+    register.add_argument("name")
+    register.add_argument("--host", required=True)
+    register.add_argument("--venv")
+    register.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+    init = subs.add_parser("init", help="create a portable config in a Git project")
+    init.add_argument("--target", required=True)
+    init.add_argument("--project")
+    choice = init.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--script", help="project-relative Bash script")
+    choice.add_argument("--command", help="remote shell command for the task")
+    init.add_argument("--name", default="test", help="task name (default: test)")
+    init.add_argument("--include", action="append", default=[], help="additional Git pathspec")
+    init.add_argument("--cwd", default=".", help="working directory in the uploaded project")
+    init.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                      help="literal task environment variable")
+    subs.add_parser("doctor", help="check manifest, transport tools and target environment")
+    subs.add_parser("files")
+    subs.add_parser("start").add_argument("task")
+    for action, argument in (("run", "task"), ("wait", "run_id"), ("fetch", "run_id")):
+        sub = subs.add_parser(action, help={"run": "submit and wait, downloading diagnostics on failure",
+                                            "wait": "wait for an existing run and collect failures",
+                                            "fetch": "download a snapshot of run diagnostics"}[action])
+        sub.add_argument(argument)
+        sub.add_argument("--output", type=Path, help="parent directory for local diagnostic bundles")
+        if action != "fetch":
+            sub.add_argument("--timeout", type=int, metavar="SECONDS", help="limit local polling time")
+    for name in ("status", "log", "result"):
+        subs.add_parser(name).add_argument("run_id")
+    args = parser.parse_args()
+    if getattr(args, "timeout", None) is not None and args.timeout <= 0:
+        parser.error("--timeout must be a positive number of seconds")
+    config = Path(args.config or "runrelay.json")
+    if args.config is None and not config.exists() and Path("agent-remote.json").is_file():
+        config = Path("agent-remote.json")
+    cfg_path = config.resolve()
+    root = cfg_path.parent
+    if args.action == "add-target":
+        env = dict(item.split("=", 1) for item in args.env)
+        env_exports(env, args.venv)
+        write_config(target_path(args.name), {"host": safe_name(args.host), "venv": args.venv, "env": env})
+        return
+    if args.action == "init":
+        init_project(args, cfg_path)
+        return
+    cfg = json.loads(cfg_path.read_text())
+    name = args.target or cfg.get("target")
+    target = json.loads(target_path(name, existing=True).read_text()) if name else cfg
+    host, project = safe_name(target["host"]), safe_name(cfg["project"])
+    env = target.get("env", {})
+    venv = target.get("venv")
+    exports = env_exports(env, venv)
+    base = ".runrelay/" + project
+    if args.action in ("files", "doctor", "start", "run"):
+        includes = cfg["include"]
+        if not isinstance(includes, list) or not includes or not all(isinstance(x, str) and x for x in includes):
+            raise ValueError("include must be a nonempty list of Git pathspecs")
+        files = manifest(root, includes)
+        if args.action == "files":
+            for entry in files[:-1].split(b"\0"):
+                print(os.fsdecode(entry))
+            return
+        if args.action == "doctor":
+            tasks = cfg.get("tasks")
+            if not isinstance(tasks, dict) or not tasks:
+                raise ValueError("tasks must be a nonempty JSON object")
+            for task_name in tasks:
+                task_command(tasks, task_name, files, exports)
+            check_remote_capabilities(host, exports, venv)
+            count = len(files[:-1].split(b"\0"))
+            print(f"OK: {host}, project {project}, {count} files")
+            return
+        task = task_command(cfg["tasks"], args.task, files, exports)
+        rid = submit(root, files, host, project, args.task, task)
+        if args.action == "run":
+            sys.exit(wait_for_task(host, project, rid, args.output, args.timeout))
+        return
+    if not valid_id(args.run_id):
+        raise ValueError("Invalid run ID")
+    run = base + "/" + args.run_id
+    if args.action == "fetch":
+        print(fetch_run(host, project, args.run_id, args.output))
+    elif args.action == "wait":
+        sys.exit(wait_for_task(host, project, args.run_id, args.output, args.timeout))
+    elif args.action == "log":
+        ssh(host, inside_run(run, "tail -n 200 output.log"))
+    else:
+        state = read_state(host, run)
+        print(state)
+        if args.action == "result":
+            if state == "running":
+                sys.exit(75)
+            sys.exit(int(state) if state.isdigit() else 125)
+
+
+def valid_id(value):
+    return re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}", value)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Local operation interrupted.", file=sys.stderr)
+        sys.exit(130)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print("runrelay:", error, file=sys.stderr)
+        sys.exit(1)

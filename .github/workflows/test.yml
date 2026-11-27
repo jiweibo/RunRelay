@@ -1,0 +1,38 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check CLI regressions
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Prepare SSH integration dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openssh-server rsync
+          sudo install -d -m 755 /run/sshd
+      - name: Run loopback SSH and rsync integration
+        run: bash tests/loopback.sh
+      - name: Build release archive
+        run: python3 tools/package.py --output-dir "$RUNNER_TEMP"
+  macos-client:
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify local project setup
+        run: |
+          cli="$PWD/runrelay"
+          "$cli" --version
+          cd "$(mktemp -d)"
+          git init -q
+          mkdir scripts
+          echo 'echo smoke' > scripts/smoke.sh
+          "$cli" init --target ci --project smoke --script scripts/smoke.sh
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/client-config"
+          "$cli" add-target ci --host loopback
+          test "$("$cli" files)" = scripts/smoke.sh

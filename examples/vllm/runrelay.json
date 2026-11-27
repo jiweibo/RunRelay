@@ -1,0 +1,9 @@
+{
+  "target": "vllm-lab",
+  "project": "vllm-bench",
+  "include": ["vllm.sh", "hotspots.sql"],
+  "tasks": {
+    "bench": {"command": ["bash", "vllm.sh", "bench"]},
+    "profile": {"command": ["bash", "vllm.sh", "profile"]}
+  }
+}

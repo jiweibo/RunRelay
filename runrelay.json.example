@@ -1,0 +1,10 @@
+{
+  "target": "lab",
+  "project": "my-project",
+  "include": ["scripts/", "src/", "tests/"],
+  "tasks": {
+    "test": {
+      "command": ["bash", "scripts/test.sh"]
+    }
+  }
+}
