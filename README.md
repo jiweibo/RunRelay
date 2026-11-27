@@ -20,7 +20,7 @@ curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.gith
 
 如果安装器提示设置 PATH，执行它打印的 export 命令，并用 `runrelay --version` 验证。需要在新终端也生效时，可将该命令加入自己的 shell 配置。可在安装前导出 `RUNRELAY_INSTALL_DIR` 自定义安装目录，或导出 `RUNRELAY_REF` 选择 CLI 的 Git 提交或分支（默认 main）。安装器校验下载的文件并试运行版本命令，成功后原子替换旧程序。离线安装仍可在解压后的源码目录运行 `mkdir -p "$HOME/.local/bin" && install -m 755 runrelay "$HOME/.local/bin/runrelay"`。
 
-执行远端任务时，客户端还需要 Git、OpenSSH 和 rsync。Linux 服务器需要 SSH 服务端、Bash、rsync、nohup、GNU stat/dd 和可读的 Linux procfs。两端的 rsync 均须支持 `--from0` 和 `--copy-dest`。
+执行远端任务时，客户端还需要 Git、OpenSSH 和 rsync。Linux 服务器需要 SSH 服务端、Bash、rsync、nohup、GNU find、sha256sum、stat、dd 和可读的 Linux procfs。两端的 rsync 均须支持 `--from0` 和 `--copy-dest`。
 
 在客户端的 `~/.ssh/config` 配置自己的主机别名，例如 `build-box`。首次手动连接并核对主机指纹，密钥有口令时先通过 ssh-agent 加载。确认可以免交互登录后，使用同一别名注册目标，供多个项目复用。
 
@@ -93,7 +93,7 @@ runrelay run unit
 - **文件清单**　`include` 使用 Git pathspec。`files` 列出匹配的已跟踪文件和未被 Git 忽略的新增文件，已删除的文件会从新快照中消失。已跟踪文件即使后来加入 .gitignore 也会被同步。
 - **命令和目录**　`cwd` 相对于新快照，默认为快照根目录。使用子目录时，清单须包含该目录中的文件。`command` 数组逐项传递字面参数。字符串交给 Bash 执行，可以使用变量、重定向和管道。项目任务应等到工作结束并返回实际退出码。
 - **目标和环境**　项目名、清单和任务可以随源码提交。将服务器别名、数据路径和虚拟环境保存在客户端目标文件中，便于项目换机。任务会继承目标的 `env`，任务同名变量优先。环境变量的值按字面字符串传递。`--venv` 会将指定虚拟环境的 bin 目录加入远端 PATH。
-- **预检**　`doctor` 校验清单、任务、非交互 SSH、两端 rsync 参数、远端 Bash、nohup、GNU stat/dd 和 procfs，以及配置的虚拟环境解释器。项目依赖由任务验证。工具会指出失败端和失败步骤。
+- **预检**　`doctor` 校验清单、任务、非交互 SSH、两端 rsync 参数、远端 Bash、nohup、GNU find、sha256sum、stat、dd 和 procfs，以及配置的虚拟环境解释器。项目依赖由任务验证。工具会指出失败端和失败步骤。
 
 注册第二个环境后，用全局 `--target` 临时切换。之后查询该运行时继续使用提交时的目标。目标文件位于 `~/.config/runrelay/targets/`，设置 `XDG_CONFIG_HOME` 时跟随该目录。
 
@@ -132,6 +132,44 @@ runrelay history --json
 默认在任务**结束后保存历史记录 1 小时**。每次提交使用当时生效的保留时间，可以填正整数秒数或 `30m`、`1h`、`7d`。运行中的任务一直可见。确认 runner 异常消失时，从首次观测到中断起计算保留期，报告的实际完成时间留空。
 
 执行 `history` 或提交新运行时，RunRelay 清理当前项目已到期的历史索引，空闲期间无需常驻进程。保留期作用于运行列表。源码快照、退出记录、远端日志、profile 和本机取回的诊断由使用者管理，过期后仍可在相同目录用运行 ID 读取已有文件。
+
+## 检查一次运行，比较两次实验
+
+`inspect` 可以回答“服务器当时跑了哪份代码”。从 v0.1.006 开始，每次上传完成后、启动任务前，RunRelay 在服务器上计算每个普通文件的 SHA-256，并记录路径、类型和权限。符号链接的摘要取自链接目标字符串。凭证同时保存提交时客户端的 Git HEAD（无提交时为 null）、目标、任务命令和工作目录。报告将这份凭证与查询时的状态、退出码和任务指标放在一起。即使任务改写源码，或历史索引已经过期，保留的运行目录仍可按 ID 查询。较早版本的运行会显示已有元数据和状态，JSON 中的 `receipt` 为 null。
+
+```bash
+baseline=$(runrelay run bench)
+# 在本地修改代码，再对同一目标和负载运行同一任务
+candidate=$(runrelay run bench)
+runrelay inspect "$candidate" --json
+runrelay compare "$baseline" "$candidate"
+runrelay compare "$baseline" "$candidate" --json --check
+```
+
+对已有的 `runrelay.json` 可以增加以下顶层配置。默认记录的环境变量列表为空。`inspect_env` 中的变量在任务启动时、目标和任务环境都生效后读取，能区分未设置（null）和空字符串。命令及选中变量的值会明文保存在运行目录中，请将口令、令牌放在清单和命令参数之外。
+
+```json
+{
+  "inspect_env": ["DATASET", "CUDA_VISIBLE_DEVICES"],
+  "metrics": {
+    "throughput": {"unit": "items/s", "direction": "higher", "max_regression_pct": 3},
+    "p99_ms": {"unit": "ms", "direction": "lower", "max_regression_pct": 5}
+  }
+}
+```
+
+构建、测试或压测脚本都可写入 `$RUNRELAY_DIAGNOSTICS_DIR/metrics.json`。下面的示例发布两项测量和本次负载条件。实际任务应填入测量值。临时文件与最终文件放在同一目录，重命名后查询端就能读到完整 JSON。
+
+```bash
+printf '%s\n' '{"values":{"throughput":1200,"p99_ms":18.5},"conditions":{"dataset":"sample-v2","batch":8}}' \
+  > "$RUNRELAY_DIAGNOSTICS_DIR/metrics.tmp"
+mv "$RUNRELAY_DIAGNOSTICS_DIR/metrics.tmp" "$RUNRELAY_DIAGNOSTICS_DIR/metrics.json"
+```
+
+- **文件和参数**　`compare` 列出新增、删除和修改的文件，以及任务、命令、环境、工作目录等字段的前后值。同一 Git 提交内的两份未提交改动也可以区分。选中环境变量、数据版本、GPU 型号或请求负载等需要保持一致的条件，可通过 `inspect_env` 或任务输出的 `conditions` 记录。
+- **指标格式**　文件上限为 1 MiB，指标值为有限数值。简单任务可以直接写 `{"throughput":1200,"p99_ms":18.5}`。`conditions` 中的值支持字符串、数值和布尔值。没有配置规则的指标仍显示两次数值。
+- **如何判定**　两次任务均成功、任务设置和测量条件一致时，使用提交时保存的指标规则判断。吞吐量从 100 降至 97，容忍 3%，仍为 `pass`；降至 96 则为 `regressed`。基线为零时百分比留空，向不利方向变化即算回退。未指定 `max_regression_pct` 时容忍度为零。
+- **自动验证**　默认输出比较报告。加 `--check` 后，退出码 0 表示通过，2 表示至少一项可判定的指标回退，3 表示证据不足（例如旧运行、任务失败、规则变更或指标缺失）。连接或读取失败返回 1。JSON 的 `reasons` 给出无法判定的原因，`metrics` 提供逐项结果。
 
 ## 提交、断线恢复与状态
 

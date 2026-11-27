@@ -1,0 +1,85 @@
+import json
+from pathlib import Path
+import runpy
+import unittest
+
+
+cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "runrelay"))
+RULE = {"unit": "items/s", "direction": "higher", "max_regression_pct": 5}
+
+
+def completed(**overrides):
+    receipt = {"files": {}, "git_commit": "commit", "command": "bench", "cwd": ".", "target": "lab",
+               "host": "gpu", "venv": None, "inspect_env": [], "environment": {}, "metric_rules": {"rate": RULE}}
+    return {"run_id": "fixture", "task": "bench", "state": "succeeded", "exit_code": 0, "receipt": receipt,
+            "metrics": {"rate": 100}, "conditions": {"batch": 4}, "metrics_error": None, **overrides}
+
+
+class ExperimentTests(unittest.TestCase):
+    def test_metric_rules_and_capture_allowlist_validation(self):
+        settings = cli["receipt_settings"]
+        self.assertEqual(settings({})["env_keys"], [])
+        for config in ({"inspect_env": "PATH"}, {"inspect_env": ["A", "A"]}, {"inspect_env": ["A-B"]},
+                       {"metrics": []}, {"metrics": {"q": {**RULE, "direction": "auto"}}},
+                       {"metrics": {"q": {**RULE, "max_regression_pct": True}}},
+                       {"metrics": {"q": {**RULE, "max_regression_pct": -1}}}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                settings(config)
+
+    def test_metrics_formats_and_invalid_numbers(self):
+        parse = cli["parse_metrics"]
+        self.assertEqual(parse(b'{"time":3.4}'), ({"time": 3.4}, {}, None))
+        sample = {"values": {"rate": 9}, "conditions": {"dataset": "test", "batch": 4}}
+        self.assertEqual(parse(json.dumps(sample)), (sample["values"], sample["conditions"], None))
+        self.assertIsNotNone(parse(None)[2])
+        for invalid in (b'{}!', b'[]', b'{"rate":true}', b'{"rate":NaN}', b'{"rate":1e400}',
+                        b'{"values":{},"conditions":{"name":[]}}'):
+            with self.subTest(data=invalid), self.assertRaises(ValueError):
+                parse(invalid)
+
+    def test_regression_threshold_and_direction(self):
+        change = cli["metric_change"]
+        for direction, before, after, expected in (
+            ("higher", 10, 9.5, "pass"), ("higher", 10, 9.4999, "regressed"),
+            ("lower", 0.1, 0.105, "pass"), ("lower", 0.1, 0.1051, "regressed"),
+            ("lower", 0, 0, "pass"), ("lower", 0, 1, "regressed"), ("higher", 0, 10, "pass"),
+            ("higher", -20, -19, "pass"), ("higher", -20, -22, "regressed"),
+        ):
+            with self.subTest(direction=direction, before=before, after=after):
+                row = change(before, after, {**RULE, "direction": direction})
+                self.assertEqual(row["status"], expected)
+                if before == 0:
+                    self.assertIsNone(row["change_pct"])
+
+    def test_no_verdict_when_measurements_are_incompatible(self):
+        compare = cli["compare_runs"]
+        base = completed()
+        different_rule = {"rate": {**RULE, "unit": "bytes/s"}}
+        for cand in (completed(receipt=None), completed(state="running", exit_code=None),
+                     completed(state="failed", exit_code=7), completed(conditions={"batch": 8}),
+                     completed(task="profile"), completed(metrics_error="invalid file"),
+                     completed(receipt={**base["receipt"], "metric_rules": different_rule}),
+                     completed(receipt={**base["receipt"], "environment": {"DATASET": "different"}})):
+            with self.subTest(candidate=cand):
+                report = compare(base, cand)
+                self.assertEqual(report["verdict"], "inconclusive")
+                self.assertEqual(report["metrics"]["rate"]["status"], "inconclusive")
+                self.assertTrue(report["reasons"])
+        self.assertIsNone(compare(completed(receipt=None), base)["files"])
+
+    def test_extra_missing_and_unconfigured_metrics(self):
+        compare = cli["compare_runs"]
+        base = completed(metrics={"rate": 100, "extra": 2})
+        report = compare(base, completed(metrics={"rate": 95, "extra": 3}))
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(report["metrics"]["extra"]["status"], "unrated")
+        self.assertEqual(report["metrics"]["extra"]["change_pct"], 50)
+        report = compare(base, completed(metrics={"extra": 2}))
+        self.assertEqual(report["verdict"], "inconclusive")
+        self.assertEqual(report["metrics"]["rate"]["status"], "missing")
+        base["receipt"]["metric_rules"] = {}
+        self.assertEqual(compare(base, base)["verdict"], "inconclusive")
+
+
+if __name__ == "__main__":
+    unittest.main()

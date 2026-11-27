@@ -2,6 +2,11 @@
   "target": "vllm-lab",
   "project": "vllm-bench",
   "include": ["vllm.sh", "hotspots.sql"],
+  "inspect_env": ["MODEL_DIR", "CUDA_VISIBLE_DEVICES"],
+  "metrics": {
+    "output_throughput": {"unit": "tokens/s", "direction": "higher", "max_regression_pct": 3},
+    "p99_ttft_ms": {"unit": "ms", "direction": "lower", "max_regression_pct": 5}
+  },
   "tasks": {
     "bench": {"command": ["bash", "vllm.sh", "bench"]},
     "profile": {"command": ["bash", "vllm.sh", "profile"]}

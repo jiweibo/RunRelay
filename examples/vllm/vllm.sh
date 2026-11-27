@@ -58,9 +58,13 @@ until curl -fsS --max-time 3 "$base/v1/models" 2>/dev/null |
     fi
     sleep 2
 done
+seed=42
+input_len=512
+output_len=128
+concurrency=${CONCURRENCY:-8}
 client=(vllm bench serve --backend vllm --base-url "$base" --model "$MODEL_DIR"
-        --served-model-name "$name" --dataset-name random --seed 42 --random-input-len 512
-        --random-output-len 128 --ignore-eos --max-concurrency "${CONCURRENCY:-8}"
+        --served-model-name "$name" --dataset-name random --seed "$seed" --random-input-len "$input_len"
+        --random-output-len "$output_len" --ignore-eos --max-concurrency "$concurrency"
         --percentile-metrics ttft,tpot,e2el)
 run_batch() {
     local label=$1 count=$2 rc
@@ -70,14 +74,23 @@ run_batch() {
             tail -c 8192 -- "$out/$label.log" >&2
             return "$rc"
         }
-    python3 - "$out/$label.json" "$count" <<'PY'
-import json, sys
+    python3 - "$out/$label.json" "$count" "$label" "$mode" "$concurrency" "$seed" "$input_len" "$output_len" <<'PY'
+import json, os, sys
+from pathlib import Path
 with open(sys.argv[1]) as f:
     r = json.load(f)
 if r.get("completed") != int(sys.argv[2]) or r.get("failed", 0):
     sys.exit("Incomplete benchmark: " + sys.argv[1])
-print(json.dumps({k: r[k] for k in ("completed", "output_throughput", "p99_ttft_ms",
-                                     "p99_tpot_ms", "p99_e2el_ms") if k in r}))
+metrics = {k: r[k] for k in ("output_throughput", "p99_ttft_ms", "p99_tpot_ms", "p99_e2el_ms")
+           if k in r and r[k] is not None}
+print(json.dumps({"completed": r["completed"], **metrics}))
+if sys.argv[3] == "measure" and os.environ.get("RUNRELAY_DIAGNOSTICS_DIR"):
+    conditions = {"mode": sys.argv[4], "prompts": int(sys.argv[2]), "concurrency": int(sys.argv[5]),
+                  "seed": int(sys.argv[6]), "input_len": int(sys.argv[7]), "output_len": int(sys.argv[8])}
+    dest = Path(os.environ["RUNRELAY_DIAGNOSTICS_DIR"]) / "metrics.json"
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"values": metrics, "conditions": conditions}, allow_nan=False))
+    tmp.replace(dest)
 PY
 }
 run_batch warmup 4

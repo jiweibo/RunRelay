@@ -2,7 +2,10 @@
 """RunRelay runs project tasks on a Linux host over SSH and brings diagnostics back."""
 import argparse
 import datetime
+import hashlib
+import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -15,9 +18,10 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 
 
-VERSION = "v0.1.005"
+VERSION = "v0.1.006"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -151,7 +155,7 @@ def env_exports(env, venv):
     return lines
 
 
-def task_command(tasks, name, files, exports):
+def task_command(tasks, name, files, exports, env_keys=()):
     if not isinstance(tasks, dict) or name not in tasks:
         raise ValueError(f"Unknown task: {name}")
     spec = tasks[name]
@@ -178,6 +182,11 @@ def task_command(tasks, name, files, exports):
     if directory.is_absolute() or ".." in directory.parts:
         raise ValueError(f"Task {name}: cwd must be relative to the project snapshot")
     lines = [*exports, *env_exports(spec.get("env", {}), None)]
+    if env_keys:
+        # Capture only the requested variables, after both levels of overrides.
+        args = " ".join('"${' + key + '+x}" "${' + key + '-}"' for key in env_keys)
+        lines.append("builtin printf '%s\\0' " + args + " >../environment.tmp && "
+                     "command -p mv -- ../environment.tmp ../environment.bin || exit 125")
     if directory != Path("."):
         prefix = os.fsencode(directory.as_posix() + "/")
         if not any(entry.startswith(prefix) for entry in files.split(b"\0")):
@@ -502,8 +511,18 @@ set -eu
 umask 077
 cd -- "$1"
 rid=$2
+IFS= read -r receipt
 cat >"$rid/runner"
-printf '%s\n' "$3" >"$rid/metadata.json"
+# Hash the received files before any project command can change the snapshot.
+(
+    cd -- "$rid/src"
+    find . -type f -exec sha256sum -z -- {} + >../hashes.bin
+    find . \( -type f -o -type l \) -printf '%y\0%m\0%P\0%l\0' >../entries.bin
+)
+printf '%s\n' "$receipt" >"$rid/receipt.tmp"
+mv -- "$rid/receipt.tmp" "$rid/receipt.json"
+printf '%s\n' "$3" >"$rid/metadata.tmp"
+mv -- "$rid/metadata.tmp" "$rid/metadata.json"
 printf '%s\n' "$rid" >"$rid/latest.tmp"
 mv -- "$rid/latest.tmp" latest
 nohup bash "$rid/runner" "$4" </dev/null >"$rid/output.log" 2>&1 &
@@ -538,7 +557,7 @@ fi
 '''
 
 
-def submit(root, files, project, task_name, command):
+def submit(root, files, project, task_name, command, receipt):
     now = datetime.datetime.now(datetime.timezone.utc)
     rid = now.strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(5)
     base = project.directory
@@ -558,7 +577,8 @@ def submit(root, files, project, task_name, command):
                            "client_version": VERSION, "history_retention_seconds": project.retention})
     wrapper = "runrelay_command=" + shlex.quote(command) + "\n" + WORKER
     with submission_step("Launch acknowledgement; check status before retrying", project.host, rid):
-        ssh(project.host, bash_command(LAUNCH, base, rid, metadata, str(project.retention)), input=wrapper.encode())
+        payload = (json.dumps(receipt) + "\n" + wrapper).encode()
+        ssh(project.host, bash_command(LAUNCH, base, rid, metadata, str(project.retention)), input=payload)
     return rid
 
 
@@ -624,7 +644,7 @@ def check_remote_capabilities(project, exports, venv):
     # The target's env/venv applies only inside the task process.
     checks = [
         "set -e",
-        'for t in bash rsync nohup stat dd; do command -v "$t" >/dev/null || '
+        'for t in bash rsync nohup stat dd find sha256sum; do command -v "$t" >/dev/null || '
         '{ echo "Install remote $t on the SSH login PATH." >&2; exit 1; }; done',
         shlex.join(probe) + ' </dev/null || { echo "Remote rsync failed the --from0/--copy-dest dry run. '
         'Install a compatible rsync on the SSH login PATH." >&2; exit 1; }',
@@ -633,6 +653,8 @@ def check_remote_capabilities(project, exports, venv):
         'test "$(printf abc | dd bs=65536 iflag=skip_bytes,count_bytes skip=1 count=1 status=none)" = b || '
         '{ echo "Remote diagnostics need GNU dd with skip_bytes, count_bytes and status=none. '
         'Install GNU coreutils on the SSH login PATH." >&2; exit 1; }',
+        "find . -maxdepth 0 -printf '' && sha256sum -z </dev/null >/dev/null || "
+        '{ echo "Remote receipts need GNU find -printf and sha256sum -z." >&2; exit 1; }',
         'test -r /proc/sys/kernel/random/boot_id && test -r /proc/$$/stat || '
         '{ echo "Remote runner tracking needs Linux procfs. Check read access to boot_id and process stat." >&2; exit 1; }',
     ]
@@ -658,6 +680,291 @@ fi
         if error.returncode == 255:
             raise ValueError(f"SSH to {host} failed. Check the SSH alias and BatchMode login.") from error
         raise ValueError(f"Remote capability check failed on {host} (exit {error.returncode}).") from error
+
+
+def metric_rules(config):
+    rules = config.get("metrics", {})
+    if not isinstance(rules, dict):
+        raise ValueError("metrics must map names to metric rules")
+    result = {}
+    for key, rule in rules.items():
+        if (not key or not isinstance(rule, dict) or
+                rule.keys() - {"unit", "direction", "max_regression_pct"} or
+                rule.get("direction") not in ("higher", "lower") or
+                not isinstance(rule.get("unit"), str) or not rule["unit"].strip()):
+            raise ValueError(f"Invalid metrics rule for {key!r}: specify unit and direction (higher or lower)")
+        limit = rule.get("max_regression_pct", 0)
+        if not finite_number(limit) or limit < 0:
+            raise ValueError(f"Invalid max_regression_pct for {key!r}")
+        result[key] = {**rule, "max_regression_pct": limit}
+    return result
+
+
+def finite_number(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def receipt_settings(cfg):
+    keys = cfg.get("inspect_env", [])
+    if (not isinstance(keys, list) or
+            not all(isinstance(key, str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", key) for key in keys)
+            or len(set(keys)) != len(keys)):
+        raise ValueError("inspect_env must be a list of distinct environment variable names")
+    return {"schema_version": 1, "env_keys": sorted(keys), "metric_rules": metric_rules(cfg)}
+
+
+def run_receipt(settings, root, spec, target_name, host, venv):
+    # HEAD describes the checkout. The inventory independently identifies uploaded bytes.
+    head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root,
+                          stdout=subprocess.PIPE, check=False, text=True)
+    if isinstance(spec, str):
+        spec = {"command": spec}
+    return {**settings, "git_commit": head.stdout.strip() or None, "command": spec["command"],
+            "cwd": str(PurePosixPath(spec.get("cwd", "."))), "target": target_name, "host": host, "venv": venv}
+
+
+# Transfer the fixed receipt files and metrics up to one MiB.
+# Byte counts preserve arbitrary Linux filenames, link targets and env values.
+READ_RECEIPT = REMOTE_STATE + r"""
+set -eu
+cd -- "$1"
+runner_state
+for f in metadata.json receipt.json hashes.bin entries.bin environment.bin diagnostics/metrics.json; do
+    if [[ -L $f || ! -f $f || ( $f == diagnostics/* && -L diagnostics ) ]]; then
+        printf '%s\n' -1
+        continue
+    fi
+    # Use one open file description even if the task publishes metrics by rename.
+    exec 3<"$f"
+    size=$(stat -Lc %s -- /proc/self/fd/3)
+    if [[ $f == diagnostics/metrics.json ]] && (( size > 1048576 )); then
+        printf '%s\n' -2
+        continue
+    fi
+    printf '%s\n' "$size"
+    head -c "$size" <&3
+done
+"""
+
+
+def receipt_block(stream):
+    line = stream.readline(32)
+    if line == b"-1\n":
+        return None
+    if line == b"-2\n":
+        raise ValueError("metrics.json exceeds 1 MiB")
+    if not re.fullmatch(rb"[0-9]{1,20}\n", line):
+        raise ValueError("Invalid receipt file length")
+    size = int(line)
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("Incomplete remote receipt")
+    return data
+
+
+def nul_fields(data, width):
+    if data is None or (data and not data.endswith(b"\0")):
+        raise ValueError("Incomplete receipt inventory")
+    parts = data.split(b"\0")[:-1]
+    if len(parts) % width:
+        raise ValueError("Invalid receipt inventory")
+    return (parts[index:index + width] for index in range(0, len(parts), width))
+
+
+def file_inventory(hashes, entries):
+    digests = {}
+    for (record,) in nul_fields(hashes, 1):
+        match = re.fullmatch(rb"([0-9a-f]{64})  \./(.+)", record, re.DOTALL)
+        if not match:
+            raise ValueError("Invalid snapshot hash record")
+        digests[match[2]] = match[1].decode("ascii")
+    files = {}
+    for kind, mode, path, target in nul_fields(entries, 4):
+        if kind == b"f" and path in digests:
+            digest = digests.pop(path)
+        elif kind == b"l":
+            digest = hashlib.sha256(target).hexdigest()
+        else:
+            raise ValueError("Inconsistent snapshot inventory")
+        files[os.fsdecode(path)] = {"type": "file" if kind == b"f" else "symlink",
+                                    "mode": mode.decode("ascii"), "sha256": digest}
+    if digests:
+        raise ValueError("Incomplete snapshot inventory")
+    return files
+
+
+def parse_metrics(data):
+    if data is None:
+        return {}, {}, "metrics.json is missing"
+    doc = json.loads(data)
+    if not isinstance(doc, dict):
+        raise ValueError("metrics.json must contain an object")
+    # Flat numeric maps are the short form. A nested map can describe the workload.
+    if isinstance(doc.get("values"), dict):
+        if doc.keys() - {"values", "conditions"}:
+            raise ValueError("Unexpected metrics.json fields")
+        values, conditions = doc["values"], doc.get("conditions", {})
+    else:
+        values, conditions = doc, {}
+    if not all(finite_number(v) for v in values.values()):
+        raise ValueError("Metric values must be finite numbers")
+    if (not isinstance(conditions, dict) or not all(isinstance(v, (str, bool)) or finite_number(v)
+                                                    for v in conditions.values())):
+        raise ValueError("Metric conditions must be named strings, booleans or finite numbers")
+    return values, conditions, None
+
+
+def inspect_run(project, rid):
+    if not valid_id(rid):
+        raise ValueError("Invalid run ID")
+    directory = project.run_dir(rid)
+    try:
+        data = ssh(project.host, bash_command(READ_RECEIPT, directory), stdout=subprocess.PIPE).stdout
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Could not inspect {rid} on {project.host} (exit {exc.returncode})") from exc
+    stream = io.BytesIO(data)
+    state = validate_state(stream.readline(32).decode("ascii").strip())
+    metadata, settings, hashes, entries, env = [receipt_block(stream) for _ in range(5)]
+    record = json.loads(metadata) if metadata else {}
+    snapshot = None
+    if settings is not None:
+        snapshot = json.loads(settings)
+        if snapshot["schema_version"] != 1:
+            raise ValueError("Unsupported receipt schema version")
+        files = file_inventory(hashes, entries)
+        canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
+        keys = snapshot.pop("env_keys")
+        environment = None if keys else {}
+        if env is not None:
+            values = list(nul_fields(env, 2))
+            if len(values) != len(keys) or any(flag not in (b"", b"x") for flag, _ in values):
+                raise ValueError("Incomplete environment receipt")
+            environment = {key: os.fsdecode(value) if flag else None
+                           for key, (flag, value) in zip(keys, values)}
+        snapshot.update(files=files, snapshot_sha256=hashlib.sha256(canonical).hexdigest(),
+                        environment=environment, inspect_env=keys)
+    try:
+        metrics, conditions, error = parse_metrics(receipt_block(stream))
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        metrics, conditions, error = {}, {}, str(exc)
+    if stream.read(1):
+        raise ValueError("Unexpected trailing receipt data")
+    code = int(state) if state.isdigit() else None
+    if code is not None:
+        state = "succeeded" if code == 0 else "failed"
+    return {**record, "run_id": rid, "host": project.host, "project": project.name,
+            "remote_dir": directory, "state": state, "exit_code": code, "receipt": snapshot,
+            "metrics": metrics, "conditions": conditions, "metrics_error": error}
+
+
+def file_changes(old, new):
+    return {"added": sorted(new.keys() - old.keys()), "removed": sorted(old.keys() - new.keys()),
+            "modified": sorted(key for key in old.keys() & new.keys() if old[key] != new[key])}
+
+
+def metric_change(before, after, rule=None):
+    baseline, candidate = Decimal(str(before)), Decimal(str(after))
+    delta = candidate - baseline
+    percent = delta * 100 / abs(baseline) if baseline else None
+    if percent is not None:
+        percent = float(percent) if abs(percent) <= sys.float_info.max else str(percent)
+    status = "unrated"
+    if rule:
+        loss = -delta if rule["direction"] == "higher" else delta
+        # Compare by multiplication so a rounded display value cannot affect the gate.
+        exceeds_limit = loss * 100 > abs(baseline) * Decimal(str(rule["max_regression_pct"]))
+        status = "regressed" if exceeds_limit else "pass"
+    return {"change_pct": percent, "status": status}
+
+
+def compare_runs(base, candidate):
+    changes = {}
+    reasons = []
+    files = None
+    a, b = base["receipt"], candidate["receipt"]
+    if a is None or b is None:
+        reasons.append("A run has no pre-launch receipt")
+    else:
+        files = file_changes(a["files"], b["files"])
+        for key in ("git_commit", "command", "cwd", "target", "host", "venv",
+                    "inspect_env", "environment", "metric_rules"):
+            if a[key] != b[key]:
+                changes[key] = {"baseline": a[key], "candidate": b[key]}
+                if key != "git_commit":
+                    reasons.append(f"{key} differs")
+        if a["environment"] is None or b["environment"] is None:
+            reasons.append("Environment capture is unavailable")
+    for key in ("task", "conditions"):
+        # In JSON, a boolean condition and a numeric condition are distinct.
+        if json.dumps(base.get(key), sort_keys=True) != json.dumps(candidate.get(key), sort_keys=True):
+            changes[key] = {"baseline": base.get(key), "candidate": candidate.get(key)}
+            reasons.append(f"{key} differs")
+    for label, run in (("baseline", base), ("candidate", candidate)):
+        if run["state"] != "succeeded":
+            reasons.append(f"{label} run is {run['state']}")
+        if run["metrics_error"]:
+            reasons.append(f"{label}: {run['metrics_error']}")
+    rules = a["metric_rules"] if a else {}
+    other_rules = b["metric_rules"] if b else {}
+    names = sorted(rules.keys() | other_rules.keys() | base["metrics"].keys() | candidate["metrics"].keys())
+    metrics = {}
+    for name in names:
+        before, after = base["metrics"].get(name), candidate["metrics"].get(name)
+        row = {"baseline": before, "candidate": after, "rule": rules.get(name), "change_pct": None}
+        if reasons:
+            row["status"] = "inconclusive"
+        elif before is None or after is None:
+            row["status"] = "missing" if name in rules else "unrated"
+        else:
+            row.update(metric_change(before, after, rules.get(name)))
+        metrics[name] = row
+    statuses = {row["status"] for row in metrics.values()}
+    if not rules:
+        reasons.append("No baseline metric rules configured")
+    if "missing" in statuses:
+        reasons.append("A configured metric is missing")
+    verdict = "inconclusive" if reasons else "pass"
+    if "regressed" in statuses:
+        verdict = "regressed"
+    fields = ("run_id", "task", "state", "exit_code", "client_version")
+    return {"baseline": {k: base.get(k) for k in fields}, "candidate": {k: candidate.get(k) for k in fields},
+            "files": files, "changes": changes, "metrics": metrics, "verdict": verdict, "reasons": reasons}
+
+
+def display_inspection(run):
+    print(f"{run['run_id']}  {run.get('task', '?')}  {run['state']}  exit={run['exit_code']}")
+    print(f"{run['host']}  {run['remote_dir']}")
+    print(f"Submitted: {run.get('submitted_at')}  Client: {run.get('client_version')}")
+    receipt = run["receipt"]
+    if receipt is None:
+        print("Pre-launch receipt unavailable for this run.")
+    else:
+        for key in ("git_commit", "target", "venv", "cwd", "command", "environment", "snapshot_sha256"):
+            print(f"{key}: {json.dumps(receipt[key])}")
+        print(f"Files ({len(receipt['files'])}):")
+        for path, info in sorted(receipt["files"].items()):
+            print(f"  {info['sha256']}  {info['mode']}  {info['type']}  {json.dumps(path)}")
+    print("Metrics:", run["metrics_error"] or json.dumps(run["metrics"], sort_keys=True))
+    if run["conditions"]:
+        print("Conditions:", json.dumps(run["conditions"], sort_keys=True))
+
+
+def display_comparison(report):
+    for label in ("baseline", "candidate"):
+        run = report[label]
+        print(f"{label}: {run['run_id']}  {run['task']}  {run['state']}  exit={run['exit_code']}")
+    print("Files:", "unknown" if report["files"] is None else json.dumps(report["files"]))
+    for key, change in report["changes"].items():
+        print(f"{key}: {json.dumps(change['baseline'])} -> {json.dumps(change['candidate'])}")
+    for key, metric in report["metrics"].items():
+        rule = metric["rule"] or {}
+        pct = metric["change_pct"]
+        suffix = f" ({pct:+.4g}%)" if isinstance(pct, float) else ""
+        print(f"{key}: {metric['baseline']} -> {metric['candidate']} {rule.get('unit', '')}{suffix}"
+              f"  [{metric['status']}]")
+    print("Verdict:", report["verdict"])
+    for reason in report["reasons"]:
+        print("  " + reason)
 
 
 def main():
@@ -689,6 +996,14 @@ def main():
     subs.add_parser("doctor", help="check manifest, transport tools and target environment")
     listing = subs.add_parser("history", help="list this project's retained runs, newest first")
     listing.add_argument("--json", action="store_true", help="print machine-readable run records")
+    inspect = subs.add_parser("inspect", help="show a run's pre-launch source, settings, state and metrics")
+    inspect.add_argument("run_id")
+    compare = subs.add_parser("compare", help="compare baseline and candidate run receipts and metrics")
+    compare.add_argument("baseline")
+    compare.add_argument("candidate")
+    compare.add_argument("--check", action="store_true", help="exit 2 on regression, 3 if inconclusive")
+    for report in (inspect, compare):
+        report.add_argument("--json", action="store_true", help="print a machine-readable report")
     subs.add_parser("files")
     subs.add_parser("start").add_argument("task")
     for action, argument in (("run", "task"), ("wait", "run_id"), ("fetch", "run_id")):
@@ -729,6 +1044,26 @@ def main():
     if args.action == "history":
         history(project, args.json)
         return
+    if args.action == "inspect":
+        run = inspect_run(project, args.run_id)
+        if args.json:
+            print(json.dumps(run, indent=2))
+        else:
+            display_inspection(run)
+        return
+    if args.action == "compare":
+        if not all(valid_id(rid) for rid in (args.baseline, args.candidate)):
+            raise ValueError("Invalid run ID")
+        base = inspect_run(project, args.baseline)
+        candidate = base if args.baseline == args.candidate else inspect_run(project, args.candidate)
+        report = compare_runs(base, candidate)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            display_comparison(report)
+        if args.check:
+            sys.exit({"pass": 0, "regressed": 2, "inconclusive": 3}[report["verdict"]])
+        return
     env = target.get("env", {})
     venv = target.get("venv")
     exports = env_exports(env, venv)
@@ -741,6 +1076,7 @@ def main():
             for entry in files[:-1].split(b"\0"):
                 print(os.fsdecode(entry))
             return
+        settings = receipt_settings(cfg)
         if args.action == "doctor":
             tasks = cfg.get("tasks")
             if not isinstance(tasks, dict) or not tasks:
@@ -751,8 +1087,9 @@ def main():
             count = len(files[:-1].split(b"\0"))
             print(f"OK: {project.host}, {project.directory}, {count} files, history {project.retention}s")
             return
-        task = task_command(cfg["tasks"], args.task, files, exports)
-        rid = submit(root, files, project, args.task, task)
+        task = task_command(cfg["tasks"], args.task, files, exports, settings["env_keys"])
+        receipt = run_receipt(settings, root, cfg["tasks"][args.task], name, project.host, venv)
+        rid = submit(root, files, project, args.task, task, receipt)
         if args.action == "run":
             sys.exit(wait_for_task(project, rid, args.output, args.timeout))
         return

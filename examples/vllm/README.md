@@ -43,6 +43,13 @@ runrelay run profile
 
 任务先做四个请求的预热，然后打印正式测量结果，包括当前 vLLM 版本提供的 completed、output_throughput、p99_ttft_ms、p99_tpot_ms、p99_e2el_ms。可通过项目任务的 env 调整 PROMPTS、CONCURRENCY、PORT、START_TIMEOUT 和 CLIENT_TIMEOUT。基线与候选使用相同环境、相同负载，分别多次运行 bench。再根据 profile 的算子、GPU kernel 和拷贝耗时提出候选改动，回到 bench 验证实际收益。
 
+示例将正式测量的吞吐量和可用延迟写入 RunRelay 的 `metrics.json`。预热数据仅用于检查。项目示例将输出吞吐量的回退阈值设为 3%，P99 首 token 延迟的回退阈值设为 5%，可根据环境的测量波动调整。模式、并发数、请求数、种子和输入输出长度随测量记录，目标模型目录和 CUDA_VISIBLE_DEVICES 随运行凭证记录。分别保存改动前后两次 `runrelay run bench` 打印的 ID，再运行以下命令。比较 bench 和 profile 时，报告会标明测量条件不同。
+
+```bash
+runrelay inspect "$candidate" --json
+runrelay compare "$baseline" "$candidate" --check
+```
+
 完整的结果 JSON、日志和 trace 留在启动输出 `Artifacts` 给出的远端目录。每份 trace 的 Perfetto 统计包含调用次数、累计耗时和单次最大耗时，跨线程及重叠区间的累计值可能超过实际经过的时间。若统计为空，先检查 trace 的 slice.category 并调整 hotspots.sql。
 
 服务退出时，示例将 server.log、warmup.log、measure.log 和热点摘要 hotspots.log 中已有文件的末尾各最多 1 MiB 写入 RunRelay 的诊断目录。`runrelay run` 会在任务失败时取回诊断，手工获取可执行 `runrelay fetch 运行ID`。模型、数据集、完整 trace 与原始结果 JSON 保留在 Linux。若要限制日志中的业务数据，请在测试脚本和服务日志配置中做脱敏处理。

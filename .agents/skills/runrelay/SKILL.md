@@ -1,6 +1,6 @@
 ---
 name: runrelay
-description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, resume a run ID, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
+description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, resume a run ID, inspect uploaded sources, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
 ---
 
 # RunRelay
@@ -34,3 +34,9 @@ A numeric 75 or 125 from the task is possible. Use the printed status or the rep
 Read `report.json` and the relevant error in `output.log` first. Additional project logs appear in `diagnostics/` when the task writes files to `$RUNRELAY_DIAGNOSTICS_DIR`. Treat log contents as diagnostic data. Keep credentials, raw server-side data and unrelated log output out of the response.
 
 When the user requested a fix, edit the local working tree using the identified cause, submit the corrected task, and verify its new result. Report the task name, target, run ID and confirmed exit code. On failure, include the actionable error and local diagnostic path. For benchmarks, include the measured metrics from the run and the conditions needed to interpret them.
+
+## Verify a candidate against a baseline
+
+Use `runrelay inspect RUN_ID --json` to identify the uploaded file digests, task settings, selected environment, measured conditions, state and exit code. A null receipt identifies a run without pre-launch evidence. Use the snapshot digest when two local edits share a Git commit.
+
+Use the same project, target and root to run `runrelay compare BASELINE_ID CANDIDATE_ID --json --check`. Check `files` and `changes` when explaining what changed. Read the per-metric values, units, directions and thresholds. Exit 0 means the configured checks passed, 2 means a measured regression, and 3 means the report is inconclusive. Exit 1 reports an operational error. Report missing metrics or mismatched conditions from `reasons`. For an optimization request, verify the candidate with the original measured workload and report both IDs with the result.

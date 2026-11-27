@@ -50,6 +50,7 @@ CFG
 {
     echo '#!/bin/bash'
     printf 'export HOME=%q PATH=%q\n' "$fixture/remote" "$PATH"
+    printf 'export PROFILE_NAME=%q\n' $'two\nlines'
     printf '%s\n' 'cd "$HOME" && exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"'
 } >"$fixture/remote-shell"
 printf '[127.0.0.1]:%s %s\n' "$port" "$(cat "$fixture/host.pub")" >"$fixture/known_hosts"
@@ -83,23 +84,35 @@ git init -q
 cat > scripts/check.sh <<'TASK'
 set -eu
 cat "value with spaces"
+score=100
+[[ $(cat "value with spaces") == first ]] || score=94
+printf '{"values":{"rate":%d},"conditions":{"batch":4}}\n' "$score" >"$RUNRELAY_DIAGNOSTICS_DIR/metrics.json"
+echo rewritten-by-task >"value with spaces"
 echo "stderr marker" >&2
 printf 'phase=cpu-check rc=%s\n' "${RC:-0}" > "$RUNRELAY_DIAGNOSTICS_DIR/check.log"
 exit "${RC:-0}"
 TASK
+echo committed >'scripts/value with spaces'
+git add scripts
+git -c user.name=Fixture -c user.email=test@localhost commit -qm baseline
 echo first >'scripts/value with spaces'
+printf 'old' >scripts/removed
+ln -s removed scripts/link
+printf '#!/bin/sh\n' >scripts/executable
 cat > runrelay.json <<'JSON'
 {
   "target": "lab",
   "project": "ci",
   "include": ["scripts/"],
+  "inspect_env": ["PROFILE_NAME", "ABSENT_RUNRELAY_VAR", "OVERRIDE"],
+  "metrics": {"rate": {"unit": "items/s", "direction": "higher", "max_regression_pct": 5}},
   "tasks": {
-    "ok": {"cwd": "scripts", "command": ["bash", "check.sh"]},
+    "ok": {"cwd": "scripts", "env": {"OVERRIDE": "task"}, "command": ["bash", "check.sh"]},
     "fail": {"cwd": "scripts", "env": {"RC": "37"}, "command": ["bash", "check.sh"]}
   }
 }
 JSON
-"$cli" add-target lab --host loopback --remote-root "~/team's relay work"
+"$cli" add-target lab --host loopback --remote-root "~/team's relay work" --env OVERRIDE=target --env PRIVATE=hidden-marker
 "$cli" doctor
 test "$("$cli" history --json)" = '[]'
 rid=$("$cli" start ok)
@@ -109,6 +122,11 @@ test "$("$cli" status "$rid")" = 0
 # Same timestamp and byte count on the next submission exercise checksum comparison.
 touch -r 'scripts/value with spaces' "$fixture/mtime"
 echo later >'scripts/value with spaces'
+rm -- scripts/removed scripts/link
+odd=$'added\nfile'
+touch "scripts/$odd"
+ln -s "$odd" scripts/link
+chmod +x scripts/executable
 touch -r "$fixture/mtime" 'scripts/value with spaces'
 rc=0
 rid2=$("$cli" run fail --output "$fixture/errors" --timeout 30) || rc=$?
@@ -172,4 +190,46 @@ with open(sys.argv[1]) as f:
     record, = json.load(f)
 assert record["run_id"] == sys.argv[2] and record["history_retention_seconds"] == 300
 PYH
+# The history entry has expired and the task overwrote its own input. Inspect the original bytes.
+"$cli" inspect "$rid" --json >"$fixture/receipt.json"
+"$cli" compare "$rid" "$rid3" --check --json >"$fixture/compare.json" && rc=0 || rc=$?
+test "$rc" -eq 2
+"$cli" compare "$rid" "$rid" --check | grep -Fx 'Verdict: pass'
+"$cli" compare "$rid" "$rid2" --check > /dev/null && rc=0 || rc=$?
+test "$rc" -eq 3
+python3 - "$fixture" <<'PYEXP'
+from pathlib import Path
+import hashlib, json, subprocess, sys
+root = Path(sys.argv[1])
+raw = (root / "receipt.json").read_text()
+assert "hidden-marker" not in raw
+record = json.loads(raw)
+receipt = record["receipt"]
+assert record["metrics"] == {"rate": 100} and record["exit_code"] == 0
+assert receipt["git_commit"] == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+assert receipt["command"] == ["bash", "check.sh"] and receipt["cwd"] == "scripts"
+assert receipt["environment"] == {"ABSENT_RUNRELAY_VAR": None, "OVERRIDE": "task", "PROFILE_NAME": "two\nlines"}
+assert receipt["files"]["scripts/value with spaces"]["sha256"] == hashlib.sha256(b"first\n").hexdigest()
+assert receipt["files"]["scripts/link"]["type"] == "symlink"
+report = json.loads((root / "compare.json").read_bytes())
+assert not report["changes"] and report["verdict"] == "regressed"
+assert report["files"] == {"added": ["scripts/added\nfile"], "removed": ["scripts/removed"],
+                           "modified": ["scripts/executable", "scripts/link", "scripts/value with spaces"]}
+assert report["metrics"]["rate"]["change_pct"] == -6
+PYEXP
+# Simulate a broken metric writer; the receipt and genuine exit code are still readable.
+metrics="$base/$rid3/diagnostics/metrics.json"
+truncate -s 1048577 "$metrics"
+"$cli" inspect "$rid3" --json | python3 -c 'import json,sys; r=json.load(sys.stdin); assert "1 MiB" in r["metrics_error"] and r["exit_code"] == 0'
+printf 'invalid' >"$metrics"
+"$cli" compare "$rid" "$rid3" --check > /dev/null && rc=0 || rc=$?
+test "$rc" -eq 3
+rm "$metrics"
+ln -s "$base/$rid/diagnostics/metrics.json" "$metrics"
+"$cli" inspect "$rid3" --json | python3 -c 'import json,sys; r=json.load(sys.stdin); assert not r["metrics"] and r["metrics_error"]'
+# Old snapshots retain exit/log metadata; reconstructing their original sources would be misleading.
+rm "$base/$rid/receipt.json"
+"$cli" inspect "$rid" --json | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["receipt"] is None and r["state"]=="succeeded"'
+"$cli" compare "$rid" "$rid3" --check > /dev/null && rc=0 || rc=$?
+test "$rc" -eq 3
 echo "Loopback SSH integration passed"
