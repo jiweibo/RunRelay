@@ -50,6 +50,13 @@ runrelay inspect "$candidate" --json
 runrelay compare "$baseline" "$candidate" --check
 ```
 
+在候选配置目录中，将 BASELINE_WORKTREE 设为基线工作树的绝对路径，两份配置都包含待测代码的上传清单时，可以使用同一项目配置分别提交五轮。若压测期间 SSH 断开，用同一实验 ID 和同一输入重试。查看 JSON 中每轮的原始吞吐、延迟以及总体中位数和 MAD。
+
+```bash
+runrelay experiment bench --baseline "$BASELINE_WORKTREE/examples/vllm" --candidate . \
+  --rounds 5 --experiment-id vllm-bench-01 --json --check
+```
+
 完整的结果 JSON、日志和 trace 留在启动输出 `Artifacts` 给出的远端目录。每份 trace 的 Perfetto 统计包含调用次数、累计耗时和单次最大耗时，跨线程及重叠区间的累计值可能超过实际经过的时间。若统计为空，先检查 trace 的 slice.category 并调整 hotspots.sql。
 
 服务退出时，示例将 server.log、warmup.log、measure.log 和热点摘要 hotspots.log 中已有文件的末尾各最多 1 MiB 写入 RunRelay 的诊断目录。`runrelay run` 会在任务失败时取回诊断，手工获取可执行 `runrelay fetch 运行ID`。模型、数据集、完整 trace 与原始结果 JSON 保留在 Linux。若要限制日志中的业务数据，请在测试脚本和服务日志配置中做脱敏处理。

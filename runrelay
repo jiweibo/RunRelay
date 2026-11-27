@@ -13,6 +13,8 @@ import secrets
 import shutil
 import tempfile
 import shlex
+import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -21,7 +23,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 
-VERSION = "v0.1.006"
+VERSION = "v0.1.007"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -495,48 +497,7 @@ def history(project, as_json):
         print("No runs in the history window.")
 
 
-PREPARE = HISTORY_SCAN + r'''
-set -eu
-umask 077
-mkdir -p -- "$1"
-cd -- "$1"
-scan_history prune
-mkdir -p -- .history
-mkdir -- "$2" "$2/src"
-if [[ -f latest ]]; then cat latest; fi
-'''
-
-LAUNCH = r'''
-set -eu
-umask 077
-cd -- "$1"
-rid=$2
-IFS= read -r receipt
-cat >"$rid/runner"
-# Hash the received files before any project command can change the snapshot.
-(
-    cd -- "$rid/src"
-    find . -type f -exec sha256sum -z -- {} + >../hashes.bin
-    find . \( -type f -o -type l \) -printf '%y\0%m\0%P\0%l\0' >../entries.bin
-)
-printf '%s\n' "$receipt" >"$rid/receipt.tmp"
-mv -- "$rid/receipt.tmp" "$rid/receipt.json"
-printf '%s\n' "$3" >"$rid/metadata.tmp"
-mv -- "$rid/metadata.tmp" "$rid/metadata.json"
-printf '%s\n' "$rid" >"$rid/latest.tmp"
-mv -- "$rid/latest.tmp" latest
-nohup bash "$rid/runner" "$4" </dev/null >"$rid/output.log" 2>&1 &
-pid=$!
-for ((i=0; i<100; i++)); do
-    [[ -f .history/$rid/record || -f $rid/exit ]] && exit 0
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 0.1
-done
-[[ -f .history/$rid/record || -f $rid/exit ]]
-'''
-
-
-WORKER = 'cd -- "$(dirname -- "$0")" || exit 125\n' + RUNNER_ID + r'''
+WORKER = 'cd -- "$(dirname -- "$0")" || exit 125\nmkdir -- claimed 2>/dev/null || exit 125\n' + RUNNER_ID + r'''
 entry=../.history/${PWD##*/}
 if ! { mkdir -- "$entry" && { printf '%s\n' "$1" && cat metadata.json; } >"$entry/record.tmp" &&
        mv -- "$entry/record.tmp" "$entry/record"; }; then
@@ -557,29 +518,173 @@ fi
 '''
 
 
-def submit(root, files, project, task_name, command, receipt):
+# Keep the request lock across the separate rsync connection. Each attempt has
+# its own directory so a disconnected transfer can never change a published run.
+SUBMISSION = HISTORY_SCAN + r'''
+set -eu
+umask 077
+mkdir -p -- "$1"
+cd -- "$1"
+key=$2
+entry=.requests/$key
+[[ ! -L .requests && ! -L $entry && ! -L $entry/lock && ! -L $entry/record ]] ||
+    { echo "Refusing linked request storage" >&2; exit 1; }
+mkdir -p -- "$entry" .history
+exec 9>>"$entry/lock"
+flock -x 9
+if [[ -f $entry/record ]]; then
+    read -r rid task_hash <"$entry/record"
+    [[ $rid =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}$ && $task_hash == "$4" ]] ||
+        { echo "Request ID belongs to another task or its record is invalid" >&2; exit 1; }
+else
+    rid=$3
+    [[ ! -e $rid ]] || { echo "Run ID already in use" >&2; exit 1; }
+    printf '%s %s\n' "$rid" "$4" >"$entry/record.tmp"
+    mv -- "$entry/record.tmp" "$entry/record"
+fi
+
+start_worker() {
+    # A lost SSH connection can leave two wrappers racing up to the mkdir in
+    # WORKER. Only the wrapper that acquired that durable claim can run user code.
+    : >"$entry/published"
+    if [[ -e $rid/exit ]]; then return; fi
+    if [[ ! -e $rid/claimed ]]; then
+        nohup bash "$rid/runner" 9>&- </dev/null >>"$rid/output.log" 2>&1 &
+    fi
+    for ((i=0; i<100; i++)); do
+        [[ -f .history/$rid/record || -e $rid/exit ]] && return
+        sleep 0.1
+    done
+    echo "Worker has no confirmed identity; check status for $rid" >&2
+}
+
+if [[ -d $rid ]]; then
+    [[ $(<"$rid/request-id") == "$key" ]] || { echo "Mismatched published run" >&2; exit 1; }
+    start_worker
+    printf 'EXISTING %s %s\n' "$rid" "$(cd -- "$rid" && runner_state)"
+    exit 0
+fi
+[[ ! -e $entry/published ]] || { echo "Published run $rid was removed; use a new request ID" >&2; exit 1; }
+scan_history prune
+# The lock excludes other live control sessions. Old directories are private
+# staging areas from interrupted attempts, never a source for a new launch.
+for old in "$entry"/upload.*; do
+    if [[ ${old##*/} =~ ^upload\.[A-Za-z0-9]{8}$ && -d $old && ! -L $old ]]; then rm -rf -- "$old"; fi
+done
+stage=$(mktemp -d -- "$entry/upload.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -- "$stage/src"
+basis=-
+if [[ -f latest ]]; then read -r basis <latest; fi
+printf 'UPLOAD %s %s %s\n' "$rid" "${stage##*/}" "$basis"
+# EOF alone is not a launch instruction. Verify the entire client payload.
+IFS= read -r checksum
+[[ $checksum =~ ^[0-9a-f]{64}$ ]]
+cat >"$stage/payload"
+printf '%s  %s\n' "$checksum" "$stage/payload" | sha256sum --check --status
+{ IFS= read -r receipt && IFS= read -r metadata && cat >"$stage/runner"; } <"$stage/payload"
+rm -- "$stage/payload"
+(
+    cd -- "$stage/src"
+    find . -type f -exec sha256sum -z -- {} + >../hashes.bin
+    find . \( -type f -o -type l \) -printf '%y\0%m\0%P\0%l\0' >../entries.bin
+)
+printf '%s\n' "$receipt" >"$stage/receipt.json"
+printf '%s\n' "$metadata" >"$stage/metadata.json"
+printf '%s\n' "$key" >"$stage/request-id"
+mv -T -- "$stage" "$rid"
+printf '%s\n' "$rid" >"$rid/latest.tmp"
+mv -- "$rid/latest.tmp" latest
+start_worker
+printf 'STARTED %s\n' "$rid"
+'''
+
+
+def new_id():
     now = datetime.datetime.now(datetime.timezone.utc)
-    rid = now.strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(5)
-    base = project.directory
-    print(rid, flush=True)
-    with submission_step("SSH preparation; no task launched", project.host, rid):
-        basis = ssh(project.host, bash_command(PREPARE, base, rid), stdout=subprocess.PIPE, text=True).stdout.strip()
-    extra = ["--copy-dest=../../" + basis + "/src"] if valid_id(basis) else []
-    # Only the generated ID crosses the rsync host:path interface. Quote the
-    # configurable directory once for the remote shell, including on older rsync.
-    remote_rsync = f"cd {shlex.quote(base)} && exec rsync"
-    with submission_step("Source upload; no task launched", project.host, rid):
-        subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *extra,
-                        "--rsync-path", remote_rsync,
-                        "-e", "ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=15 -oServerAliveCountMax=3",
-                        "./", f"{project.host}:{rid}/src/"], cwd=root, input=files, check=True)
-    metadata = json.dumps({"run_id": rid, "task": task_name, "submitted_at": now.isoformat(),
-                           "client_version": VERSION, "history_retention_seconds": project.retention})
-    wrapper = "runrelay_command=" + shlex.quote(command) + "\n" + WORKER
-    with submission_step("Launch acknowledgement; check status before retrying", project.host, rid):
-        payload = (json.dumps(receipt) + "\n" + wrapper).encode()
-        ssh(project.host, bash_command(LAUNCH, base, rid, metadata, str(project.retention)), input=payload)
-    return rid
+    return now.strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(5)
+
+
+def state_path(project, group, key):
+    safe_name(key)
+    if len(key) > 128:
+        raise ValueError("Request or experiment ID exceeds 128 characters")
+    scope = json.dumps([project.host, project.directory]).encode()
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return root / "runrelay" / hashlib.sha256(scope).hexdigest() / group / (key + ".json")
+
+
+def save_intent(path, record):
+    try:
+        create_file(path, (json.dumps(record) + "\n").encode())
+    except FileExistsError:
+        if json.loads(path.read_bytes()) != record:
+            raise ValueError(f"ID already bound to different inputs: {path.stem}")
+
+
+@dataclass
+class TaskInput:
+    root: Path
+    files: bytes
+    command: str
+    receipt: dict
+
+
+def submit(project, task_name, key, load_input, id_output, experiment=None):
+    # Save the operation before the first network call. Different clients using
+    # one key each propose an ID; the remote record selects the canonical one.
+    # New submissions can report local configuration errors before opening SSH.
+    # A retry can attach even if its original source tree is no longer available.
+    source = load_input() if key is None else None
+    key = new_id() if key is None else key
+    record = {"request_id": key, "host": project.host, "directory": project.directory, "task": task_name}
+    if experiment:
+        record["experiment"] = experiment
+    save_intent(state_path(project, "requests", key), record)
+    print(f"Request {key} ({task_name})", file=sys.stderr, flush=True)
+    proposed = key if valid_id(key) else new_id()
+    task_hash = hashlib.sha256(json.dumps([task_name, experiment], sort_keys=True).encode()).hexdigest()
+    script = bash_command(SUBMISSION, project.directory, key, proposed, task_hash)
+    with subprocess.Popen(ssh_argv(project.host, script), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+        try:
+            fields = client.stdout.readline(512).decode("ascii").split()
+            if not fields and client.wait() not in (255, -9, -15):
+                raise ValueError(f"Remote request {key} rejected on {project.host}; see remote diagnostic above")
+            if len(fields) < 2 or not valid_id(fields[1]):
+                raise ValueError(f"Cannot reserve request {key} on {project.host}; retry with --request-id {key}")
+            rid = fields[1]
+            print(rid, file=id_output, flush=True)
+            if len(fields) == 3 and fields[0] == "EXISTING":
+                state = validate_state(fields[2])
+                if client.wait():
+                    raise ValueError(f"Lost response for request {key}; retry with --request-id {key}")
+                print(f"Existing run {rid}, state {state}", file=sys.stderr)
+                return rid
+            if (len(fields) != 4 or fields[0] != "UPLOAD" or
+                    not re.fullmatch(r"upload\.[A-Za-z0-9]{8}", fields[2])):
+                raise ValueError("Unexpected remote upload response")
+            if source is None:
+                source = load_input()
+            stage = f".requests/{key}/{fields[2]}/src/"
+            basis = fields[3]
+            extra = ["--copy-dest=../../../../" + basis + "/src"] if valid_id(basis) else []
+            remote_rsync = f"cd {shlex.quote(project.directory)} && exec rsync"
+            with submission_step(f"Source upload; retry with --request-id {key}", project.host, rid):
+                subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *extra, "--rsync-path", remote_rsync,
+                                "-e", "ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=15 -oServerAliveCountMax=3",
+                                "./", f"{project.host}:{stage}"], cwd=source.root, input=source.files, check=True)
+            metadata = {**record, "run_id": rid, "submitted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "client_version": VERSION, "history_retention_seconds": project.retention}
+            wrapper = f"set -- {project.retention}\nrunrelay_command=" + shlex.quote(source.command) + "\n" + WORKER
+            payload = (json.dumps(source.receipt) + "\n" + json.dumps(metadata) + "\n" + wrapper).encode()
+            wire = hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload
+            reply, _ = client.communicate(wire)
+            if client.returncode or reply != f"STARTED {rid}\n".encode():
+                raise ValueError(f"Launch acknowledgement lost for {rid}; retry with --request-id {key}")
+            return rid
+        finally:
+            if client.poll() is None:
+                client.kill()
 
 
 def read_state(host, run, timeout=None):
@@ -644,7 +749,7 @@ def check_remote_capabilities(project, exports, venv):
     # The target's env/venv applies only inside the task process.
     checks = [
         "set -e",
-        'for t in bash rsync nohup stat dd find sha256sum; do command -v "$t" >/dev/null || '
+        'for t in bash rsync nohup stat dd find sha256sum flock; do command -v "$t" >/dev/null || '
         '{ echo "Install remote $t on the SSH login PATH." >&2; exit 1; }; done',
         shlex.join(probe) + ' </dev/null || { echo "Remote rsync failed the --from0/--copy-dest dry run. '
         'Install a compatible rsync on the SSH login PATH." >&2; exit 1; }',
@@ -832,7 +937,6 @@ def inspect_run(project, rid):
         if snapshot["schema_version"] != 1:
             raise ValueError("Unsupported receipt schema version")
         files = file_inventory(hashes, entries)
-        canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
         keys = snapshot.pop("env_keys")
         environment = None if keys else {}
         if env is not None:
@@ -841,7 +945,7 @@ def inspect_run(project, rid):
                 raise ValueError("Incomplete environment receipt")
             environment = {key: os.fsdecode(value) if flag else None
                            for key, (flag, value) in zip(keys, values)}
-        snapshot.update(files=files, snapshot_sha256=hashlib.sha256(canonical).hexdigest(),
+        snapshot.update(files=files, snapshot_sha256=snapshot_digest(files),
                         environment=environment, inspect_env=keys)
     try:
         metrics, conditions, error = parse_metrics(receipt_block(stream))
@@ -867,7 +971,7 @@ def metric_change(before, after, rule=None):
     delta = candidate - baseline
     percent = delta * 100 / abs(baseline) if baseline else None
     if percent is not None:
-        percent = float(percent) if abs(percent) <= sys.float_info.max else str(percent)
+        percent = json_number(percent)
     status = "unrated"
     if rule:
         loss = -delta if rule["direction"] == "higher" else delta
@@ -967,6 +1071,182 @@ def display_comparison(report):
         print("  " + reason)
 
 
+def project_files(cfg, root):
+    includes = cfg["include"]
+    if not isinstance(includes, list) or not includes or not all(isinstance(x, str) and x for x in includes):
+        raise ValueError("include must be a nonempty list of Git pathspecs")
+    return manifest(root, includes)
+
+
+def load_task(cfg, root, target, name, project, task):
+    files = project_files(cfg, root)
+    settings = receipt_settings(cfg)
+    venv = target.get("venv")
+    exports = env_exports(target.get("env", {}), venv)
+    command = task_command(cfg["tasks"], task, files, exports, settings["env_keys"])
+    receipt = run_receipt(settings, root, cfg["tasks"][task], name, project.host, venv)
+    return TaskInput(root, files, command, receipt)
+
+
+def freeze_source(source, directory):
+    """Copy the selected working-tree files once, including literal symlink targets."""
+    directory.mkdir()
+    files = {}
+    for raw in source.files[:-1].split(b"\0"):
+        name = os.fsdecode(raw)
+        src, dest = source.root / name, directory / name
+        src.parent.resolve().relative_to(source.root)
+        dest.parent.resolve().relative_to(directory)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            target = os.readlink(src)
+            dest.symlink_to(target)
+            digest = hashlib.sha256(os.fsencode(target))
+            kind = "symlink"
+        else:
+            digest = hashlib.sha256()
+            with src.open("rb") as reader, dest.open("xb") as writer:
+                for block in iter(lambda: reader.read(1024 * 1024), b""):
+                    digest.update(block)
+                    writer.write(block)
+            shutil.copystat(src, dest)
+            kind = "file"
+        files[name] = {"type": kind, "mode": format(stat.S_IMODE(dest.lstat().st_mode), "o"),
+                       "sha256": digest.hexdigest()}
+    frozen = TaskInput(directory, source.files, source.command, source.receipt)
+    return frozen, snapshot_digest(files)
+
+
+def snapshot_digest(files):
+    canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def distribution(values):
+    if not values:
+        return None
+    numbers = [Decimal(str(v)) for v in values]
+    center = statistics.median(numbers)
+    mad = statistics.median([abs(v - center) for v in numbers])
+    return {"median": json_number(center), "mad": json_number(mad)}
+
+
+def json_number(number):
+    return float(number) if abs(number) <= sys.float_info.max else str(number)
+
+
+def summarize_rounds(experiment_id, count, rounds):
+    # Keep raw observations and order even when an early failure stops the series.
+    observations = []
+    reasons = []
+    comparisons = []
+    reference = {}
+    for index, pair in enumerate(rounds, 1):
+        observation = {}
+        for arm, run in pair.items():
+            receipt = run["receipt"] or {}
+            observation[arm] = {k: run[k] for k in ("run_id", "state", "exit_code", "metrics", "conditions", "metrics_error")}
+            observation[arm]["snapshot_sha256"] = receipt.get("snapshot_sha256")
+            if run["state"] != "succeeded":
+                reasons.append(f"Round {index} {arm}: {run['state']}")
+            if arm in reference:
+                first = reference[arm]
+                if receipt.get("snapshot_sha256") != (first["receipt"] or {}).get("snapshot_sha256"):
+                    reasons.append(f"Round {index} {arm}: source snapshot changed")
+                for reason in compare_runs(first, run)["reasons"]:
+                    reasons.append(f"Round {index} {arm}: {reason}")
+            else:
+                reference[arm] = run
+        observations.append({"round": index, "order": list(pair), **observation})
+        if "baseline" in pair and "candidate" in pair:
+            comparison = compare_runs(pair["baseline"], pair["candidate"])
+            comparisons.append(comparison)
+            reasons.extend(f"Round {index}: {r}" for r in comparison["reasons"])
+    if len(comparisons) < count:
+        reasons.append("Experiment stopped before all pairs completed")
+    if len(comparisons) < 3:
+        reasons.append("At least three complete pairs are required")
+    metrics = {}
+    for name in sorted({k for comparison in comparisons for k in comparison["metrics"]}):
+        rows = [comparison["metrics"][name] for comparison in comparisons if name in comparison["metrics"]]
+        rule = rows[0]["rule"]
+        result = {"rule": rule}
+        for arm in ("baseline", "candidate"):
+            result[arm] = distribution([row[arm] for row in rows if row[arm] is not None])
+        statuses = {row["status"] for row in rows}
+        if not rule:
+            status = "unrated"
+        elif reasons or len(rows) != count:
+            status = "inconclusive"
+        elif statuses == {"pass"} or statuses == {"regressed"}:
+            status = rows[0]["status"]
+        else:
+            status = "inconclusive"
+        result["status"] = status
+        metrics[name] = result
+    if not reasons:
+        reasons.extend(f"{name}: paired results straddle the configured threshold"
+                       for name, row in metrics.items() if row["status"] == "inconclusive")
+    verdict = "inconclusive" if reasons else "pass"
+    if any(metric["status"] == "regressed" for metric in metrics.values()):
+        verdict = "regressed"
+    return {"experiment_id": experiment_id, "requested_rounds": count, "rounds": observations,
+            "metrics": metrics, "reasons": reasons, "verdict": verdict}
+
+
+def run_experiment(args, cfg, root, target, target_name, project):
+    key = new_id() if args.experiment_id is None else args.experiment_id
+    intent = state_path(project, "experiments", key)
+    print(f"Experiment {key}; resume with --experiment-id {key}", file=sys.stderr)
+    arms = {}
+    signatures = {}
+    rounds = []
+    with tempfile.TemporaryDirectory(prefix="runrelay-experiment-") as tmp:
+        for arm, path in (("baseline", args.baseline), ("candidate", args.candidate or root)):
+            source = load_task(cfg, Path(path).resolve(), target, target_name, project, args.task)
+            arms[arm], digest = freeze_source(source, Path(tmp).resolve() / arm)
+            config = json.dumps([source.command, source.receipt], sort_keys=True).encode()
+            signatures[arm] = {"snapshot": digest, "settings": hashlib.sha256(config).hexdigest()}
+        plan = {"experiment_id": key, "rounds": args.rounds, "task": args.task, "inputs": signatures}
+        save_intent(intent, plan)
+        binding = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+        for number in range(1, args.rounds + 1):
+            order = ("baseline", "candidate") if number % 2 else ("candidate", "baseline")
+            pair = {}
+            rounds.append(pair)
+            for arm in order:
+                # Deterministic child keys let a restarted experiment attach to earlier samples.
+                child = "exp-" + hashlib.sha256(json.dumps([key, number, arm]).encode()).hexdigest()
+                print(f"Round {number}/{args.rounds} {arm}", file=sys.stderr)
+                sample_info = {"id": key, "round": number, "arm": arm, "signature": binding}
+                try:
+                    rid = submit(project, args.task, child, lambda: arms[arm], sys.stderr, sample_info)
+                    code = wait_for_task(project, rid, args.output, args.timeout)
+                    sample = inspect_run(project, rid)
+                except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                    raise ValueError(f"{error}\nResume the experiment with --experiment-id {key}") from error
+                if sample["receipt"]:
+                    # The aggregate uses the snapshot hash. Keep memory independent
+                    # of the number of source files times the number of rounds.
+                    sample["receipt"]["files"] = {}
+                pair[arm] = sample
+                if code:
+                    return summarize_rounds(key, args.rounds, rounds)
+    return summarize_rounds(key, args.rounds, rounds)
+
+
+def display_experiment(report):
+    print(f"Experiment {report['experiment_id']}  ({report['requested_rounds']} pairs requested)")
+    for pair in report["rounds"]:
+        print(f"Round {pair['round']}: " + " / ".join(
+            f"{arm} {pair[arm]['run_id']} {json.dumps(pair[arm]['metrics'])}" for arm in pair["order"]))
+    for name, row in report["metrics"].items():
+        print(f"{name}: baseline {row['baseline']}, candidate {row['candidate']}  [{row['status']}]")
+    print("Verdict:", report["verdict"])
+    for reason in report["reasons"]:
+        print("  " + reason)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
@@ -1001,16 +1281,31 @@ def main():
     compare = subs.add_parser("compare", help="compare baseline and candidate run receipts and metrics")
     compare.add_argument("baseline")
     compare.add_argument("candidate")
-    compare.add_argument("--check", action="store_true", help="exit 2 on regression, 3 if inconclusive")
-    for report in (inspect, compare):
+    experiment = subs.add_parser("experiment", help="run paired benchmarks from two local source trees")
+    experiment.add_argument("task")
+    experiment.add_argument("--baseline", type=Path, required=True, help="baseline source directory in a Git checkout")
+    experiment.add_argument("--candidate", type=Path, help="candidate source directory (default: config directory)")
+    experiment.add_argument("--rounds", type=int, default=5, help="number of baseline/candidate pairs (default: 5)")
+    experiment.add_argument("--experiment-id", help="reuse recorded runs when resuming this experiment")
+    experiment.add_argument("--output", type=Path, help="parent directory for failure diagnostics")
+    experiment.add_argument("--timeout", type=int, help="limit local wait time per run, in seconds")
+    for gate in (compare, experiment):
+        gate.add_argument("--check", action="store_true", help="exit 2 on regression, 3 if inconclusive")
+    for report in (inspect, compare, experiment):
         report.add_argument("--json", action="store_true", help="print a machine-readable report")
+    requests = subs.add_parser("requests", help="list locally saved request IDs for this target and project")
+    requests.add_argument("--json", action="store_true")
     subs.add_parser("files")
-    subs.add_parser("start").add_argument("task")
+    start = subs.add_parser("start")
+    start.add_argument("task")
+    start.add_argument("--request-id", help="reuse the same submission on retry")
     for action, argument in (("run", "task"), ("wait", "run_id"), ("fetch", "run_id")):
         sub = subs.add_parser(action, help={"run": "submit and wait, downloading diagnostics on failure",
                                             "wait": "wait for an existing run and collect failures",
                                             "fetch": "download a snapshot of run diagnostics"}[action])
         sub.add_argument(argument)
+        if action == "run":
+            sub.add_argument("--request-id", help="reuse the same submission on retry")
         sub.add_argument("--output", type=Path, help="parent directory for local diagnostic bundles")
         if action != "fetch":
             sub.add_argument("--timeout", type=int, metavar="SECONDS", help="limit local polling time")
@@ -1019,6 +1314,8 @@ def main():
     args = parser.parse_args()
     if getattr(args, "timeout", None) is not None and args.timeout <= 0:
         parser.error("--timeout must be a positive number of seconds")
+    if args.action == "experiment" and args.rounds < 1:
+        parser.error("--rounds must be positive")
     cfg_path = Path(args.config or "runrelay.json").resolve()
     root = cfg_path.parent
     if args.action == "add-target":
@@ -1041,6 +1338,19 @@ def main():
     project = RemoteProject(
         safe_name(target["host"]), safe_name(cfg["project"]), remote_root(root_setting), retention_seconds(retention)
     )
+    if args.action == "requests":
+        directory = state_path(project, "requests", "index").parent
+        records = []
+        for path in directory.glob("*.json"):
+            saved = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+            records.append({**json.loads(path.read_bytes()), "saved_at": saved.isoformat()})
+        records.sort(key=lambda item: item["saved_at"], reverse=True)
+        if args.json:
+            print(json.dumps(records, indent=2))
+        else:
+            for item in records:
+                print(f"{item['saved_at']}  {item['request_id']}  {item['task']}")
+        return
     if args.action == "history":
         history(project, args.json)
         return
@@ -1051,47 +1361,47 @@ def main():
         else:
             display_inspection(run)
         return
-    if args.action == "compare":
-        if not all(valid_id(rid) for rid in (args.baseline, args.candidate)):
-            raise ValueError("Invalid run ID")
-        base = inspect_run(project, args.baseline)
-        candidate = base if args.baseline == args.candidate else inspect_run(project, args.candidate)
-        report = compare_runs(base, candidate)
+    if args.action in ("experiment", "compare"):
+        if args.action == "experiment":
+            report = run_experiment(args, cfg, root, target, name, project)
+            display = display_experiment
+        else:
+            if not all(valid_id(rid) for rid in (args.baseline, args.candidate)):
+                raise ValueError("Invalid run ID")
+            base = inspect_run(project, args.baseline)
+            candidate = base if args.baseline == args.candidate else inspect_run(project, args.candidate)
+            report = compare_runs(base, candidate)
+            display = display_comparison
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            display_comparison(report)
+            display(report)
         if args.check:
             sys.exit({"pass": 0, "regressed": 2, "inconclusive": 3}[report["verdict"]])
         return
-    env = target.get("env", {})
-    venv = target.get("venv")
-    exports = env_exports(env, venv)
-    if args.action in ("files", "doctor", "start", "run"):
-        includes = cfg["include"]
-        if not isinstance(includes, list) or not includes or not all(isinstance(x, str) and x for x in includes):
-            raise ValueError("include must be a nonempty list of Git pathspecs")
-        files = manifest(root, includes)
+    if args.action in ("start", "run"):
+        rid = submit(project, args.task, args.request_id,
+                     lambda: load_task(cfg, root, target, name, project, args.task), sys.stdout)
+        if args.action == "run":
+            sys.exit(wait_for_task(project, rid, args.output, args.timeout))
+        return
+    if args.action in ("files", "doctor"):
+        files = project_files(cfg, root)
         if args.action == "files":
             for entry in files[:-1].split(b"\0"):
                 print(os.fsdecode(entry))
             return
-        settings = receipt_settings(cfg)
-        if args.action == "doctor":
-            tasks = cfg.get("tasks")
-            if not isinstance(tasks, dict) or not tasks:
-                raise ValueError("tasks must be a nonempty JSON object")
-            for task_name in tasks:
-                task_command(tasks, task_name, files, exports)
-            check_remote_capabilities(project, exports, venv)
-            count = len(files[:-1].split(b"\0"))
-            print(f"OK: {project.host}, {project.directory}, {count} files, history {project.retention}s")
-            return
-        task = task_command(cfg["tasks"], args.task, files, exports, settings["env_keys"])
-        receipt = run_receipt(settings, root, cfg["tasks"][args.task], name, project.host, venv)
-        rid = submit(root, files, project, args.task, task, receipt)
-        if args.action == "run":
-            sys.exit(wait_for_task(project, rid, args.output, args.timeout))
+        receipt_settings(cfg)
+        venv = target.get("venv")
+        exports = env_exports(target.get("env", {}), venv)
+        tasks = cfg.get("tasks")
+        if not isinstance(tasks, dict) or not tasks:
+            raise ValueError("tasks must be a nonempty JSON object")
+        for task_name in tasks:
+            task_command(tasks, task_name, files, exports)
+        check_remote_capabilities(project, exports, venv)
+        count = len(files[:-1].split(b"\0"))
+        print(f"OK: {project.host}, {project.directory}, {count} files, history {project.retention}s")
         return
     if not valid_id(args.run_id):
         raise ValueError("Invalid run ID")

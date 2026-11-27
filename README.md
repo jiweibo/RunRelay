@@ -20,7 +20,7 @@ curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.gith
 
 如果安装器提示设置 PATH，执行它打印的 export 命令，并用 `runrelay --version` 验证。需要在新终端也生效时，可将该命令加入自己的 shell 配置。可在安装前导出 `RUNRELAY_INSTALL_DIR` 自定义安装目录，或导出 `RUNRELAY_REF` 选择 CLI 的 Git 提交或分支（默认 main）。安装器校验下载的文件并试运行版本命令，成功后原子替换旧程序。离线安装仍可在解压后的源码目录运行 `mkdir -p "$HOME/.local/bin" && install -m 755 runrelay "$HOME/.local/bin/runrelay"`。
 
-执行远端任务时，客户端还需要 Git、OpenSSH 和 rsync。Linux 服务器需要 SSH 服务端、Bash、rsync、nohup、GNU find、sha256sum、stat、dd 和可读的 Linux procfs。两端的 rsync 均须支持 `--from0` 和 `--copy-dest`。
+执行远端任务时，客户端还需要 Git、OpenSSH 和 rsync。Linux 服务器需要 SSH 服务端、Bash、rsync、nohup、flock（util-linux）、GNU find、sha256sum、stat、dd 和可读的 Linux procfs。两端的 rsync 均须支持 `--from0` 和 `--copy-dest`。
 
 在客户端的 `~/.ssh/config` 配置自己的主机别名，例如 `build-box`。首次手动连接并核对主机指纹，密钥有口令时先通过 ssh-agent 加载。确认可以免交互登录后，使用同一别名注册目标，供多个项目复用。
 
@@ -93,7 +93,7 @@ runrelay run unit
 - **文件清单**　`include` 使用 Git pathspec。`files` 列出匹配的已跟踪文件和未被 Git 忽略的新增文件，已删除的文件会从新快照中消失。已跟踪文件即使后来加入 .gitignore 也会被同步。
 - **命令和目录**　`cwd` 相对于新快照，默认为快照根目录。使用子目录时，清单须包含该目录中的文件。`command` 数组逐项传递字面参数。字符串交给 Bash 执行，可以使用变量、重定向和管道。项目任务应等到工作结束并返回实际退出码。
 - **目标和环境**　项目名、清单和任务可以随源码提交。将服务器别名、数据路径和虚拟环境保存在客户端目标文件中，便于项目换机。任务会继承目标的 `env`，任务同名变量优先。环境变量的值按字面字符串传递。`--venv` 会将指定虚拟环境的 bin 目录加入远端 PATH。
-- **预检**　`doctor` 校验清单、任务、非交互 SSH、两端 rsync 参数、远端 Bash、nohup、GNU find、sha256sum、stat、dd 和 procfs，以及配置的虚拟环境解释器。项目依赖由任务验证。工具会指出失败端和失败步骤。
+- **预检**　`doctor` 校验清单、任务、非交互 SSH、两端 rsync 参数、远端 Bash、nohup、flock、GNU find、sha256sum、stat、dd 和 procfs，以及配置的虚拟环境解释器。项目依赖由任务验证。工具会指出失败端和失败步骤。
 
 注册第二个环境后，用全局 `--target` 临时切换。之后查询该运行时继续使用提交时的目标。目标文件位于 `~/.config/runrelay/targets/`，设置 `XDG_CONFIG_HOME` 时跟随该目录。
 
@@ -171,6 +171,36 @@ mv "$RUNRELAY_DIAGNOSTICS_DIR/metrics.tmp" "$RUNRELAY_DIAGNOSTICS_DIR/metrics.js
 - **如何判定**　两次任务均成功、任务设置和测量条件一致时，使用提交时保存的指标规则判断。吞吐量从 100 降至 97，容忍 3%，仍为 `pass`；降至 96 则为 `regressed`。基线为零时百分比留空，向不利方向变化即算回退。未指定 `max_regression_pct` 时容忍度为零。
 - **自动验证**　默认输出比较报告。加 `--check` 后，退出码 0 表示通过，2 表示至少一项可判定的指标回退，3 表示证据不足（例如旧运行、任务失败、规则变更或指标缺失）。连接或读取失败返回 1。JSON 的 `reasons` 给出无法判定的原因，`metrics` 提供逐项结果。
 
+## 多轮性能实验
+
+准备两个本地 Git 工作树。下面的命令从当前候选项目读取 `runrelay.json`，对两个目录使用同一条任务命令、上传清单、目标和指标规则。基线可以是另一个 worktree，也可以带未提交的改动。省略 `--candidate` 时使用配置文件所在目录。
+
+```bash
+runrelay experiment bench --baseline ../project-baseline --candidate . \
+  --rounds 5 --experiment-id scheduler-test-01 --json --check > experiment.json
+```
+
+RunRelay 在本机临时目录各复制一份选定源码，一轮内串行运行基线与候选，相邻轮次对调先后顺序。五轮共十次执行。JSON 给出每轮的顺序、两个运行 ID、源码摘要、原始指标和测量条件，并按版本汇总指标中位数及中位绝对偏差（MAD）。
+
+至少三对完整且条件一致的样本才能判定。某项指标每一对都越过回退阈值时判为回退，每一对都在容忍范围内时通过。样本落在阈值两侧时，该指标为 `inconclusive`。这是逐对判断阈值的一致性检查。通过表示满足配置的回退容忍度；要声称提速，还需结合原始值和波动幅度。任务执行失败会保留已取得的样本、取回诊断并停止后续轮次。`--check` 的退出码与 `compare` 相同。
+
+SSH 断开或某次 `--timeout` 到期时，用原参数和相同实验 ID 再运行一次，已启动的样本会接回原运行。请保留两份输入和配置。更换代码、任务或轮数时使用新实验 ID。省略 `--experiment-id` 会创建新实验并在标准错误输出 ID。
+
+## 弱网下恢复同一次提交
+
+例如，给一次昂贵的 GPU 压测指定请求 ID。第一次提交和断线恢复可以使用完全相同的命令。
+
+```bash
+runrelay run bench --request-id gpu-check-42
+runrelay requests --json
+```
+
+同一远端账号、存储根目录和项目内，多台客户端使用同一个请求 ID 和任务时，共用一个运行 ID。已上传并发布的任务直接返回原运行及状态。上传中断时，重试会从当前本地工作树重新上传到独立暂存目录。服务端校验完整的启动消息后发布目录，并在用户命令执行前领取一次性标记。若服务器在领取标记后异常停机，状态可能为 `unknown` 或 `interrupted`，此时可按运行 ID 取回诊断。
+
+未指定请求 ID 时，每次命令会生成新 ID。可用 `runrelay requests` 在本机按时间找回请求 ID 和任务名。请求 ID 最长 128 个字符，以字母或数字开头，可含点、下划线和连字符。重试沿用同一 ID；有意启动另一份任务时换用新 ID。
+
+本机记录默认在 `~/.local/state/runrelay`，支持 `XDG_STATE_HOME`。服务器把请求绑定保存在项目目录的 `.requests/`，需要支持 `flock` 和目录原子重命名的文件系统。请求绑定独立于默认一小时的运行历史索引。手工移走运行目录后，旧请求仍能阻止重跑。请在这个项目还有重试需求时保留 `.requests/`。
+
 ## 提交、断线恢复与状态
 
 | 用途 | 命令 |
@@ -185,7 +215,7 @@ mv "$RUNRELAY_DIAGNOSTICS_DIR/metrics.tmp" "$RUNRELAY_DIAGNOSTICS_DIR/metrics.js
 
 新运行存放在配置的远端根目录内，其中 `<项目>/<运行ID>/src/` 为本次源码快照。rsync 可以复用上一次上传的文件作为比对基础。旧运行保留，按服务器的空间预算清理。外部数据库、共享目录及端口的并发使用由项目安排。
 
-`start` 和 `run` 会先输出 ID，成功提交后任务在远端后台继续执行。SSH 准备或上传失败时，可根据本机标准错误中的阶段和原始错误修复。若启动后丢失确认，先用原目标和 ID 查询状态。断线、Ctrl-C 或 `run`、`wait` 的轮询超时后，可以用 `wait` 重连已提交任务。轮询间隔从 1 秒逐步增长到 15 秒。
+`start` 和 `run` 在首次连接前将请求 ID 写入本机状态目录并打印到标准错误，服务端分配的运行 ID 仍在标准输出首行。任务成功提交后在远端后台继续执行。断线、Ctrl-C 或轮询超时后，已有运行 ID 可用 `wait` 继续等待。
 
 | status 输出 | 含义 | result 退出码 |
 |---|---|---|

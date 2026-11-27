@@ -51,7 +51,19 @@ CFG
     echo '#!/bin/bash'
     printf 'export HOME=%q PATH=%q\n' "$fixture/remote" "$PATH"
     printf 'export PROFILE_NAME=%q\n' $'two\nlines'
-    printf '%s\n' 'cd "$HOME" && exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"'
+    cat <<'REMOTE'
+cd "$HOME" || exit 1
+if [[ -f hold-ack && $SSH_ORIGINAL_COMMAND == *"UPLOAD %s"* ]]; then
+    /bin/bash -c "$SSH_ORIGINAL_COMMAND" | while IFS= read -r line; do
+        if [[ $line == STARTED* ]]; then
+            while [[ -e hold-ack ]]; do sleep .05; done
+        fi
+        printf '%s\n' "$line"
+    done
+    exit "${PIPESTATUS[0]}"
+fi
+exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"
+REMOTE
 } >"$fixture/remote-shell"
 printf '[127.0.0.1]:%s %s\n' "$port" "$(cat "$fixture/host.pub")" >"$fixture/known_hosts"
 cat >"$fixture/client.conf" <<CFG
@@ -65,9 +77,9 @@ Host loopback
     GlobalKnownHostsFile /dev/null
     StrictHostKeyChecking yes
 CFG
-printf '#!/bin/bash\nexec %q -F %q "$@"\n' "$ssh_bin" "$fixture/client.conf" >"$fixture/bin/ssh"
+printf '#!/bin/bash\nif [[ -n ${TEST_RR_SSH_PID:-} && ${!#} == *"UPLOAD %%s"* ]]; then echo $$ >"$TEST_RR_SSH_PID"; fi\nexec %q -F %q "$@"\n' "$ssh_bin" "$fixture/client.conf" >"$fixture/bin/ssh"
 chmod 700 "$fixture/bin/ssh" "$fixture/remote-shell"
-export PATH="$fixture/bin:$PATH" XDG_CACHE_HOME="$fixture/cache" XDG_CONFIG_HOME="$fixture/config"
+export PATH="$fixture/bin:$PATH" XDG_STATE_HOME="$fixture/state" XDG_CACHE_HOME="$fixture/cache" XDG_CONFIG_HOME="$fixture/config"
 "$sshd_bin" -D -e -f "$fixture/sshd.conf" 2>"$fixture/sshd.log" &
 sshd_pid=$!
 for _ in {1..40}; do
@@ -86,6 +98,12 @@ set -eu
 cat "value with spaces"
 score=100
 [[ $(cat "value with spaces") == first ]] || score=94
+if [[ -f "$HOME/experiment-executions" ]]; then
+    echo "$score" >>"$HOME/experiment-executions"
+    if [[ $score == 94 ]]; then
+        while [[ -f "$HOME/pause-candidate" ]]; do sleep .05; done
+    fi
+fi
 printf '{"values":{"rate":%d},"conditions":{"batch":4}}\n' "$score" >"$RUNRELAY_DIAGNOSTICS_DIR/metrics.json"
 echo rewritten-by-task >"value with spaces"
 echo "stderr marker" >&2
@@ -232,4 +250,86 @@ rm "$base/$rid/receipt.json"
 "$cli" inspect "$rid" --json | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["receipt"] is None and r["state"]=="succeeded"'
 "$cli" compare "$rid" "$rid3" --check > /dev/null && rc=0 || rc=$?
 test "$rc" -eq 3
+# Hold only the launch acknowledgement in the fixture, then kill the real SSH
+# client after the task writes its PID. A second client must attach to that run.
+cat >scripts/once.sh <<'TASK'
+set -eu
+printf '%s\n' "$$" >>"$HOME/executions"
+while [[ -e $HOME/hold-task ]]; do sleep .05; done
+exit 19
+TASK
+python3 - <<'PY'
+import json
+from pathlib import Path
+p = Path("runrelay.json")
+cfg = json.loads(p.read_bytes())
+cfg["tasks"]["once"] = "bash scripts/once.sh"
+p.write_text(json.dumps(cfg))
+PY
+touch "$fixture/remote/hold-ack" "$fixture/remote/hold-task"
+TEST_RR_SSH_PID="$fixture/ssh.pid" "$cli" start once --request-id retry-test >"$fixture/first.id" &
+first_client=$!
+for _ in {1..200}; do
+    [[ -s "$fixture/remote/executions" && -s "$fixture/ssh.pid" ]] && break
+    sleep .05
+done
+test -s "$fixture/remote/executions"
+kill -KILL "$(cat "$fixture/ssh.pid")"
+if wait "$first_client"; then echo "Expected lost acknowledgement" >&2; exit 1; fi
+rm "$fixture/remote/hold-ack"
+# A new local state directory simulates an independent client. The remote record
+# is authoritative even when the local tree no longer has the entry point.
+mv scripts/once.sh "$fixture/once.sh"
+retried=$(XDG_STATE_HOME="$fixture/other-client" "$cli" start once --request-id retry-test)
+test "$retried" = "$(cat "$fixture/first.id")"
+test "$("$cli" status "$retried")" = running
+rm "$fixture/remote/hold-task"
+"$cli" run once --request-id retry-test --output "$fixture/errors" --timeout 30 >"$fixture/retry.id" && rc=0 || rc=$?
+test "$rc" -eq 19
+test "$(cat "$fixture/retry.id")" = "$retried"
+test "$(wc -l <"$fixture/remote/executions")" -eq 1
+"$cli" requests --json | python3 -c 'import json,sys; assert any(r["request_id"] == "retry-test" and r["task"] == "once" for r in json.load(sys.stdin))'
+if XDG_STATE_HOME="$fixture/third-client" "$cli" start ok --request-id retry-test; then exit 1; fi
+mv "$fixture/once.sh" scripts/once.sh
+# Simultaneous first submissions also converge; a fresh request is an intentional new job.
+"$cli" start once --request-id concurrent >"$fixture/concurrent1.id" &
+p1=$!
+XDG_STATE_HOME="$fixture/other-client" "$cli" start once --request-id concurrent >"$fixture/concurrent2.id" &
+p2=$!
+wait "$p1"; wait "$p2"
+cmp "$fixture/concurrent1.id" "$fixture/concurrent2.id"
+test "$(wc -l <"$fixture/remote/executions")" -eq 2
+test "$(cat "$fixture/concurrent1.id")" != "$retried"
+
+# Use two uncommitted Git working trees and the same CPU-only benchmark task.
+mkdir "$fixture/baseline"
+cp -a scripts "$fixture/baseline/"
+git -C "$fixture/baseline" init -q
+echo first >"$fixture/baseline/scripts/value with spaces"
+experiment=(experiment ok --baseline "$fixture/baseline" --rounds 3 --experiment-id series --json --check)
+touch "$fixture/remote/experiment-executions" "$fixture/remote/pause-candidate"
+"$cli" "${experiment[@]}" --timeout 3 > /dev/null && rc=0 || rc=$?
+test "$rc" -eq 1
+test "$(wc -l <"$fixture/remote/experiment-executions")" -eq 2
+rm "$fixture/remote/pause-candidate"
+"$cli" "${experiment[@]}" >"$fixture/series.json" && rc=0 || rc=$?
+test "$rc" -eq 2
+"$cli" "${experiment[@]}" >"$fixture/resumed.json" && rc=0 || rc=$?
+test "$rc" -eq 2
+cmp "$fixture/series.json" "$fixture/resumed.json"
+test "$(wc -l <"$fixture/remote/experiment-executions")" -eq 6
+python3 - "$fixture/series.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["verdict"] == "regressed"
+assert [row["order"] for row in r["rounds"]] == [["baseline","candidate"],["candidate","baseline"],["baseline","candidate"]]
+ids = {row[arm]["run_id"] for row in r["rounds"] for arm in row["order"]}
+assert len(ids) == 6
+for arm in ("baseline","candidate"):
+    assert len({row[arm]["snapshot_sha256"] for row in r["rounds"]}) == 1
+assert r["metrics"]["rate"]["baseline"] == {"median":100,"mad":0}
+assert r["metrics"]["rate"]["candidate"] == {"median":94,"mad":0}
+PY
+echo changed >"$fixture/baseline/scripts/value with spaces"
+if "$cli" "${experiment[@]}" > /dev/null; then exit 1; else test "$?" -eq 1; fi
 echo "Loopback SSH integration passed"

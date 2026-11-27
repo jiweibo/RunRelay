@@ -81,5 +81,37 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(compare(base, base)["verdict"], "inconclusive")
 
 
+    def series(self, scores, *, batches=None):
+        rounds = []
+        for i, score in enumerate(scores):
+            conditions = {"batch": batches[i] if batches else 4}
+            rounds.append({"baseline": completed(run_id=f"b{i}", conditions=conditions),
+                           "candidate": completed(run_id=f"c{i}", conditions=conditions, metrics={"rate": score})})
+        return cli["summarize_rounds"]("series", len(rounds), rounds)
+
+    def test_series_consistent_and_mixed_thresholds(self):
+        passing = self.series([96, 95, 101])
+        self.assertEqual(passing["verdict"], "pass")
+        self.assertEqual(passing["metrics"]["rate"]["candidate"], {"median": 96, "mad": 1})
+        self.assertEqual(self.series([92, 94, 93])["verdict"], "regressed")
+        noisy = self.series([90, 99, 94])
+        self.assertEqual(noisy["verdict"], "inconclusive")
+        self.assertTrue(any("threshold" in r for r in noisy["reasons"]))
+        self.assertEqual([p["candidate"]["metrics"]["rate"] for p in noisy["rounds"]], [90, 99, 94])
+
+    def test_series_requires_three_pairs_and_common_conditions_across_rounds(self):
+        self.assertEqual(self.series([84, 85])["verdict"], "inconclusive")
+        result = self.series([80, 81, 80], batches=[4, 8, 4])
+        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertTrue(any("conditions" in r for r in result["reasons"]))
+
+    def test_partial_series_preserves_failed_run(self):
+        pair = {"candidate": completed(run_id="failed", state="failed", exit_code=9)}
+        report = cli["summarize_rounds"]("series", 3, [pair])
+        self.assertEqual(report["verdict"], "inconclusive")
+        self.assertEqual(report["rounds"][0]["candidate"]["exit_code"], 9)
+        self.assertTrue(any("failed" in r for r in report["reasons"]))
+
+
 if __name__ == "__main__":
     unittest.main()

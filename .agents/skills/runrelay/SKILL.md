@@ -16,7 +16,7 @@ Use the client's shell in the Git project the user wants to test. RunRelay uploa
 
 ## Submit once
 
-For an ordinary validation, execute `runrelay run TASK`, substituting the selected task name. Save the run ID printed on the first stdout line. Capture stderr and the command's exit status; failure diagnostics and their local path are reported on stderr.
+For an ordinary validation, execute `runrelay run TASK`, substituting the selected task name. Save the request ID printed on stderr and the run ID on the first stdout line. For a retryable workflow, choose one operation ID and use `runrelay run TASK --request-id KEY` throughout its retries. Capture stderr and the command's exit status; failure diagnostics and their local path are reported on stderr.
 
 For a long job, execute `runrelay start TASK`, record the ID, then execute `runrelay wait RUN_ID --timeout 600`. Substitute the actual ID in each shell invocation. The timeout bounds this local wait. When the user asked for a final result, continue waiting on that ID across tool calls until completion or a concrete blocker.
 
@@ -24,7 +24,7 @@ For a long job, execute `runrelay start TASK`, record the ID, then execute `runr
 
 | Observation | Action |
 |---|---|
-| SSH disconnected, wait timed out, or launch acknowledgement was lost | Query `runrelay status RUN_ID` on the original target. If running, use `wait` on the same ID. If the ID was lost, match task and submission time in `runrelay history --json`. |
+| SSH disconnected, wait timed out, or launch acknowledgement was lost | Query `runrelay status RUN_ID` on the original target. If running, use `wait` on the same ID. Recover the request key with `runrelay requests --json` on the submitting client. On v0.1.007 or newer retry `start` or `run` with the same task and `--request-id KEY` to attach. For older runs, match the task and time in `runrelay history --json`. |
 | Status is a number | This is the recorded task exit code. Use `runrelay log RUN_ID` for the last 200 lines. For a complete failure log, use the local diagnostics from run/wait, or `runrelay fetch RUN_ID`. |
 | Status is `interrupted` or `unknown` | Fetch available logs and inspect `report.json`. The task has no confirmed exit code. Verify whether child processes still occupy the resource before submitting again. |
 | SSH preparation or source upload explicitly failed before launch | Read the local transport error and use `doctor`. Fix the target, upload scope or connectivity before retrying. |
@@ -40,3 +40,5 @@ When the user requested a fix, edit the local working tree using the identified 
 Use `runrelay inspect RUN_ID --json` to identify the uploaded file digests, task settings, selected environment, measured conditions, state and exit code. A null receipt identifies a run without pre-launch evidence. Use the snapshot digest when two local edits share a Git commit.
 
 Use the same project, target and root to run `runrelay compare BASELINE_ID CANDIDATE_ID --json --check`. Check `files` and `changes` when explaining what changed. Read the per-metric values, units, directions and thresholds. Exit 0 means the configured checks passed, 2 means a measured regression, and 3 means the report is inconclusive. Exit 1 reports an operational error. Report missing metrics or mismatched conditions from `reasons`. For an optimization request, verify the candidate with the original measured workload and report both IDs with the result.
+
+For repeated performance validation, choose the two local Git source directories and use `runrelay experiment TASK --baseline BASE_DIR --candidate CANDIDATE_DIR --rounds 5 --experiment-id KEY --json --check`. Use the candidate project configuration for both arms. Keep the same inputs and experiment ID across disconnects. Report each metric's raw observations, median and median absolute deviation, and cite the relevant run IDs. An inconclusive result can reflect measurements on both sides of the threshold or different workload conditions.
