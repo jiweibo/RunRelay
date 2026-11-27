@@ -53,7 +53,8 @@ class TestFetch(unittest.TestCase):
             return [str(self.transport), host, command]
         with patch.dict(os.environ, REMOTE_ROOT=str(self.root), FETCH_MODE=mode), \
              patch.dict(FETCH.__globals__, ssh_argv=argv):
-            return FETCH("loopback", "project", RID, self.downloads)
+            project = CLI["RemoteProject"]("loopback", "project", CLI["remote_root"]("~/.runrelay"), 3600)
+            return FETCH(project, RID, self.downloads)
 
     def test_complete(self):
         result = self.fetch("complete")

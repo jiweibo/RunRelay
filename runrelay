@@ -4,7 +4,7 @@ import argparse
 import datetime
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
@@ -14,9 +14,12 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 
-VERSION = "v0.1.002"
+VERSION = "v0.1.003"
+DEFAULT_REMOTE_ROOT = "~/.runrelay"
+DEFAULT_HISTORY_RETENTION = "1h"
 
 
 def ssh_argv(host, script):
@@ -49,14 +52,68 @@ def safe_name(value):
     return value
 
 
-def target_path(name, *, existing=False):
+def target_path(name):
     directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    filename = safe_name(name) + ".json"
-    current = directory / "runrelay" / "targets" / filename
-    legacy = directory / "agent-remote" / "targets" / filename
-    if existing and not current.exists() and legacy.is_file():
-        return legacy
-    return current
+    return directory / "runrelay" / "targets" / (safe_name(name) + ".json")
+
+
+def remote_root(value):
+    if not isinstance(value, str) or not value.strip() or any(ord(ch) < 32 for ch in value):
+        raise ValueError("remote_root must be a nonempty Linux path")
+    if value == "~":
+        value = "."
+    elif value.startswith("~/"):
+        value = value[2:].lstrip("/")
+    elif value.startswith("~"):
+        raise ValueError("Use ~/ for the login home, or an absolute Linux path")
+    path = PurePosixPath(value)
+    if ".." in path.parts:
+        raise ValueError("remote_root cannot contain '..'")
+    return path
+
+
+def retention_seconds(value):
+    if type(value) is int:
+        seconds = value
+    elif isinstance(value, str) and (match := re.fullmatch(r"([0-9]+)([smhd]?)", value)):
+        seconds = int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+    else:
+        raise ValueError("history_retention expects positive seconds or a duration such as 30m, 1h or 7d")
+    if not 0 < seconds <= 2147483647:
+        raise ValueError("history_retention must fit in a positive 32-bit number of seconds")
+    return seconds
+
+
+def storage_options(args):
+    options = {}
+    setting = args.remote_root if args.remote_root is not None else args.root_override
+    if setting is not None:
+        remote_root(setting)
+        options["remote_root"] = setting
+    if args.history_retention is not None:
+        retention_seconds(args.history_retention)
+        options["history_retention"] = args.history_retention
+    return options
+
+
+@dataclass(frozen=True)
+class RemoteProject:
+    host: str
+    name: str
+    root: PurePosixPath
+    retention: int
+
+    @property
+    def directory(self):
+        path = self.root / self.name
+        return str(path) if path.is_absolute() else "./" + str(path)
+
+    def run_dir(self, rid):
+        return self.directory + "/" + rid
+
+
+def bash_command(script, *args):
+    return shlex.join(["bash", "-c", script, "runrelay", *args])
 
 
 def create_file(path, content):
@@ -156,7 +213,7 @@ def init_project(args, path):
                     "env": dict(item.split("=", 1) for item in args.env)}}
     task_command(tasks, name, files, [])
     write_config(path, {"project": project, "target": target,
-                        "include": includes, "tasks": tasks})
+                        "include": includes, "tasks": tasks, **storage_options(args)})
 
 
 # Fields after the last ") " in /proc/PID/stat start at field 3 (state).
@@ -207,10 +264,7 @@ runner_state() {
 
 
 def inside_run(run, command):
-    # A read-only fallback keeps pre-rename runs accessible by their original ID.
-    legacy = run.replace(".runrelay/", ".agent-remote/", 1)
-    return (f"if test -d {shlex.quote(run)}; then cd {shlex.quote(run)}; "
-            f"else cd {shlex.quote(legacy)}; fi && {command}")
+    return f"cd {shlex.quote(run)} && {command}"
 
 
 def validate_state(state):
@@ -297,24 +351,24 @@ def unpack_diagnostics(stream, dest):
         lengths[name] = {"file_bytes": total, "saved_bytes": length}
 
 
-def fetch_run(host, project, rid, output=None):
+def fetch_run(project, rid, output=None):
     """Return a new diagnostics snapshot directory; publish only on success."""
     if output is None:
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        output = cache / "runrelay" / host / project
+        output = cache / "runrelay" / project.host / project.name
     parent = Path(output).expanduser().resolve()
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{rid}-", dir=parent))
-    run = f".runrelay/{project}/{rid}"
+    run = project.run_dir(rid)
     try:
         command = inside_run(run, "bash -c " + shlex.quote(FETCH_SCRIPT))
-        with subprocess.Popen(ssh_argv(host, command), stdout=subprocess.PIPE,
+        with subprocess.Popen(ssh_argv(project.host, command), stdout=subprocess.PIPE,
                               stdin=subprocess.DEVNULL) as connection:
             try:
                 state, files = unpack_diagnostics(connection.stdout, stage)
                 status = connection.wait()
                 if status:
-                    raise ValueError(f"Could not fetch {rid} from {host} (SSH command exit {status})")
+                    raise ValueError(f"Could not fetch {rid} from {project.host} (SSH command exit {status})")
             finally:
                 # The reader can fail before the writer finishes (e.g. a full local disk).
                 # Stop this SSH transfer before Popen waits on an unread pipe.
@@ -326,7 +380,7 @@ def fetch_run(host, project, rid, output=None):
                 raise ValueError("Inconsistent exit code in remote diagnostics")
             exit_code = int(state)
             state = "failed" if exit_code else "succeeded"
-        report = {"run_id": rid, "host": host, "project": project, "state": state,
+        report = {"run_id": rid, "host": project.host, "project": project.name, "remote_dir": run, "state": state,
                   "exit_code": exit_code, "files": files}
         (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         published = parent / stage.name[1:]
@@ -346,36 +400,165 @@ def submission_step(stage, host, rid):
         raise ValueError(f"{stage} failed on {host} ({detail}), run {rid}") from error
 
 
-def submit(root, files, host, project, task_name, command):
+# A history entry is published once per launch. Its first line is a lifetime in
+# seconds; its second is the same one-line JSON metadata as the run snapshot.
+# The worker publishes end atomically, so completed history survives even when
+# the operator later moves the run directory to another disk.
+HISTORY_SCAN = REMOTE_STATE + r'''
+scan_history() {
+    local mode=$1 now entry rid ttl metadata ended state observed
+    [[ ! -L .history ]] || { echo "Refusing linked history directory" >&2; return 1; }
+    now=$(date +%s)
+    for entry in .history/*; do
+        rid=${entry##*/}
+        [[ $rid =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}$ ]] || continue
+        [[ -d $entry && ! -L $entry && -f $entry/record && ! -L $entry/record ]] || continue
+        { IFS= read -r ttl && IFS= read -r metadata; } <"$entry/record" || continue
+        [[ $ttl =~ ^[1-9][0-9]{0,9}$ ]] || { echo "Skipping invalid retention for $rid" >&2; continue; }
+        ended=0
+        if [[ -f $entry/end ]]; then
+            read -r ended state <"$entry/end" || continue
+            [[ $ended =~ ^[1-9][0-9]{0,10}$ && $state =~ ^[0-9]{1,3}$ ]] ||
+                { echo "Skipping invalid completion record for $rid" >&2; continue; }
+        else
+            state=unknown
+            if [[ -d $rid && ! -L $rid ]]; then
+                state=$(cd -- "$rid" && runner_state)
+            fi
+            if [[ $state =~ ^[0-9]+$ ]]; then
+                ended=$(stat -c %Y -- "$rid/exit")
+            elif [[ $state == interrupted || ! -d $rid ]]; then
+                # The exact finish time is unavailable. Count from the first
+                # observation without resetting the clock on subsequent reads.
+                observed=$entry/observed
+                if [[ ! -f $observed ]]; then
+                    (set -C; : >"$observed") 2>/dev/null || [[ -f $observed ]] || continue
+                fi
+                ended=$(stat -c %Y -- "$observed") || continue
+            fi
+        fi
+        if (( ended > 0 && now - ended >= ttl )); then
+            rm -f -- "$entry/record" "$entry/end" "$entry/end.tmp" "$entry/observed"
+            if ! rmdir -- "$entry" 2>/dev/null && [[ -d $entry ]]; then
+                echo "Additional files retained in $entry" >&2
+            fi
+        elif [[ $mode == list ]]; then
+            printf '%s\t%s\t%s\n' "$state" "$ended" "$metadata"
+        fi
+    done
+}
+'''
+
+
+def history(project, as_json):
+    script = HISTORY_SCAN + '\nset -eu\n[[ -e $1 ]] || exit 0\ncd -- "$1"\nscan_history list'
+    try:
+        result = ssh(project.host, bash_command(script, project.directory), stdout=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"Could not read history on {project.host} (exit {error.returncode})") from error
+    rows = []
+    for line in result.stdout.splitlines():
+        state, end, metadata = line.split("\t", 2)
+        state = validate_state(state)
+        record = json.loads(metadata)
+        rid = record["run_id"]
+        if not valid_id(rid):
+            raise ValueError(f"Invalid run ID in history: {rid!r}")
+        code = int(state) if state.isdigit() else None
+        if code is not None:
+            state = "failed" if code else "succeeded"
+        timestamp = int(end)
+        ended = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc) if timestamp else None
+        expires = ended + datetime.timedelta(seconds=record["history_retention_seconds"]) if ended else None
+        rows.append({**record, "host": project.host, "project": project.name, "remote_dir": project.run_dir(rid),
+                     "state": state, "exit_code": code, "finished_at": ended.isoformat() if ended and code is not None else None,
+                     "expires_at": expires.isoformat() if expires else None})
+    rows.sort(key=lambda row: row["submitted_at"], reverse=True)
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    elif rows:
+        print("RUN ID                       SUBMITTED (UTC)        STATE        EXIT  TASK")
+        for row in rows:
+            exit_text = "-" if row["exit_code"] is None else str(row["exit_code"])
+            submitted = row["submitted_at"][:19].replace("T", " ")
+            print(f'{row["run_id"]}  {submitted}  {row["state"]:<11}  {exit_text:>4}  {row["task"]}')
+    else:
+        print("No runs in the history window.")
+
+
+PREPARE = HISTORY_SCAN + r'''
+set -eu
+umask 077
+mkdir -p -- "$1"
+cd -- "$1"
+scan_history prune
+mkdir -p -- .history
+mkdir -- "$2" "$2/src"
+if [[ -f latest ]]; then cat latest; fi
+'''
+
+LAUNCH = r'''
+set -eu
+umask 077
+cd -- "$1"
+rid=$2
+cat >"$rid/runner"
+printf '%s\n' "$3" >"$rid/metadata.json"
+printf '%s\n' "$rid" >"$rid/latest.tmp"
+mv -- "$rid/latest.tmp" latest
+nohup bash "$rid/runner" "$4" </dev/null >"$rid/output.log" 2>&1 &
+pid=$!
+for ((i=0; i<100; i++)); do
+    [[ -f .history/$rid/record || -f $rid/exit ]] && exit 0
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+done
+[[ -f .history/$rid/record || -f $rid/exit ]]
+'''
+
+
+WORKER = 'cd -- "$(dirname -- "$0")" || exit 125\n' + RUNNER_ID + r'''
+entry=../.history/${PWD##*/}
+if ! { mkdir -- "$entry" && { printf '%s\n' "$1" && cat metadata.json; } >"$entry/record.tmp" &&
+       mv -- "$entry/record.tmp" "$entry/record"; }; then
+    echo "Cannot register run history" >&2
+    printf '125\n' >exit.tmp && mv -- exit.tmp exit
+    exit 125
+fi
+export RUNRELAY_DIAGNOSTICS_DIR="$PWD/diagnostics"
+(mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" && cd src && bash -c "$runrelay_command")
+rc=$?
+# Commit the authoritative result before caching it in history. If the worker
+# stops between these writes, both history and wait can still use the exit file.
+printf '%s\n' "$rc" >exit.tmp && mv -- exit.tmp exit || exit 125
+if ! { ended=$(stat -c %Y -- exit) && printf '%s %s\n' "$ended" "$rc" >"$entry/end.tmp" &&
+       mv -- "$entry/end.tmp" "$entry/end"; }; then
+    echo "Could not finalize run history; exit file provides the result" >&2
+fi
+'''
+
+
+def submit(root, files, project, task_name, command):
     now = datetime.datetime.now(datetime.timezone.utc)
     rid = now.strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(5)
-    base = ".runrelay/" + project
-    run = base + "/" + rid
+    base = project.directory
     print(rid, flush=True)
-    with submission_step("SSH preparation; no task launched", host, rid):
-        prepare = (f"umask 077 && mkdir -p {base} && mkdir {run} && mkdir {run}/src && "
-                   f"if test -f {base}/latest; then cat {base}/latest; fi")
-        basis = ssh(host, prepare, stdout=subprocess.PIPE, text=True).stdout.strip()
+    with submission_step("SSH preparation; no task launched", project.host, rid):
+        basis = ssh(project.host, bash_command(PREPARE, base, rid), stdout=subprocess.PIPE, text=True).stdout.strip()
     extra = ["--copy-dest=../../" + basis + "/src"] if valid_id(basis) else []
-    with submission_step("Source upload; no task launched", host, rid):
+    # Only the generated ID crosses the rsync host:path interface. Quote the
+    # configurable directory once for the remote shell, including on older rsync.
+    remote_rsync = f"cd {shlex.quote(base)} && exec rsync"
+    with submission_step("Source upload; no task launched", project.host, rid):
         subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *extra,
+                        "--rsync-path", remote_rsync,
                         "-e", "ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=15 -oServerAliveCountMax=3",
-                        "./", host + ":" + run + "/src/"], cwd=root, input=files, check=True)
+                        "./", f"{project.host}:{rid}/src/"], cwd=root, input=files, check=True)
     metadata = json.dumps({"run_id": rid, "task": task_name, "submitted_at": now.isoformat(),
-                           "client_version": VERSION})
-    wrapper = ('cd "$(dirname "$0")" || exit 125\n' + RUNNER_ID +
-               'export RUNRELAY_DIAGNOSTICS_DIR="$PWD/diagnostics"\n'
-               '(mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" && cd src && bash -c ' + shlex.quote(command) + ')\n'
-               'rc=$?\nprintf "%s\\n" "$rc" >exit.tmp && mv exit.tmp exit\n')
-    with submission_step("Launch acknowledgement; check status before retrying", host, rid):
-        # Acknowledge only after the worker has published its identity or an exit code.
-        launch = (f"umask 077 && cat >{run}/runner && printf '%s\\n' {shlex.quote(metadata)} >{run}/metadata.json "
-                  f"&& echo {rid} >{run}/latest.tmp && mv {run}/latest.tmp {base}/latest || exit 1\n"
-                  f"nohup bash {run}/runner </dev/null >{run}/output.log 2>&1 &\n"
-                  f"pid=$!; i=0; while ! test -f {run}/runner.id && ! test -f {run}/exit; do "
-                  'kill -0 "$pid" 2>/dev/null && test "$i" -lt 100 || break; '
-                  f'sleep 0.1; i=$((i+1)); done; test -f {run}/runner.id || test -f {run}/exit')
-        ssh(host, launch, input=wrapper.encode())
+                           "client_version": VERSION, "history_retention_seconds": project.retention})
+    wrapper = "runrelay_command=" + shlex.quote(command) + "\n" + WORKER
+    with submission_step("Launch acknowledgement; check status before retrying", project.host, rid):
+        ssh(project.host, bash_command(LAUNCH, base, rid, metadata, str(project.retention)), input=wrapper.encode())
     return rid
 
 
@@ -385,7 +568,7 @@ def read_state(host, run, timeout=None):
     return validate_state(state)
 
 
-def wait_for_task(host, project, rid, output, timeout):
+def wait_for_task(project, rid, output, timeout):
     deadline = time.monotonic() + timeout if timeout else None
     interval = 1
     timeout_message = f"Wait timed out; resume with wait {rid} on the same target."
@@ -394,11 +577,11 @@ def wait_for_task(host, project, rid, output, timeout):
         if remaining is not None and remaining <= 0:
             raise ValueError(timeout_message)
         try:
-            state = read_state(host, ".runrelay/" + project + "/" + rid, remaining)
+            state = read_state(project.host, project.run_dir(rid), remaining)
         except subprocess.TimeoutExpired as error:
             raise ValueError(timeout_message) from error
         except (OSError, subprocess.CalledProcessError) as error:
-            raise ValueError(f"Cannot read remote status from {host}. Resume with wait {rid} on the same target.") from error
+            raise ValueError(f"Cannot read remote status from {project.host}. Resume with wait {rid} on the same target.") from error
         if state != "running":
             break
         delay = interval if deadline is None else min(interval, max(0, deadline - time.monotonic()))
@@ -410,10 +593,10 @@ def wait_for_task(host, project, rid, output, timeout):
     else:
         code = 125
         print(f"Remote runner state: {state}. No recorded task exit code. "
-              f"Check this run on {host} before resubmitting.", file=sys.stderr)
+              f"Check this run on {project.host} before resubmitting.", file=sys.stderr)
     if code:
         try:
-            directory = fetch_run(host, project, rid, output)
+            directory = fetch_run(project, rid, output)
             print(f"Diagnostics: {directory}", file=sys.stderr)
             log = directory / "output.log"
             if log.is_file():
@@ -427,7 +610,8 @@ def wait_for_task(host, project, rid, output, timeout):
     return code
 
 
-def check_remote_capabilities(host, exports, venv):
+def check_remote_capabilities(project, exports, venv):
+    host = project.host
     for tool in ("ssh", "rsync"):
         if not shutil.which(tool):
             raise ValueError(f"Install {tool} locally and make it available on PATH.")
@@ -452,6 +636,19 @@ def check_remote_capabilities(host, exports, venv):
         'test -r /proc/sys/kernel/random/boot_id && test -r /proc/$$/stat || '
         '{ echo "Remote runner tracking needs Linux procfs. Check read access to boot_id and process stat." >&2; exit 1; }',
     ]
+    # Probe the storage path before applying task-specific environment variables.
+    checks.append(bash_command(r'''
+set -eu
+ancestor=$1
+while [[ ! -e $ancestor && ! -L $ancestor ]]; do ancestor=$(dirname -- "$ancestor"); done
+[[ -d $ancestor && -x $ancestor && -w $ancestor ]] || {
+    echo "Cannot create or write remote project directory: $1 (check $ancestor)" >&2; exit 1;
+}
+if [[ -e $1/.history || -L $1/.history ]]; then
+    [[ -d $1/.history && ! -L $1/.history && -w $1/.history && -x $1/.history ]] ||
+        { echo "Invalid or unwritable history directory: $1/.history" >&2; exit 1; }
+fi
+''', project.directory))
     if venv:
         checks.extend([*exports, 'test -x "$VIRTUAL_ENV/bin/python" || '
                        '{ echo "Invalid venv: $VIRTUAL_ENV" >&2; exit 1; }'])
@@ -467,6 +664,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--config", help="project configuration (default: runrelay.json)")
+    parser.add_argument("--remote-root", dest="root_override", help="override remote storage root for this invocation")
     parser.add_argument("--target", help="override the project target for this invocation")
     subs = parser.add_subparsers(dest="action", required=True)
     register = subs.add_parser("add-target", help="save a reusable Linux environment on this Mac")
@@ -476,6 +674,9 @@ def main():
     register.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
     init = subs.add_parser("init", help="create a portable config in a Git project")
     init.add_argument("--target", required=True)
+    for setup in (init, register):
+        setup.add_argument("--remote-root", help="remote storage root (default: ~/.runrelay)")
+        setup.add_argument("--history-retention", help="finished run history lifetime, e.g. 1h (default) or 7d")
     init.add_argument("--project")
     choice = init.add_mutually_exclusive_group(required=True)
     choice.add_argument("--script", help="project-relative Bash script")
@@ -486,6 +687,8 @@ def main():
     init.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                       help="literal task environment variable")
     subs.add_parser("doctor", help="check manifest, transport tools and target environment")
+    listing = subs.add_parser("history", help="list this project's retained runs, newest first")
+    listing.add_argument("--json", action="store_true", help="print machine-readable run records")
     subs.add_parser("files")
     subs.add_parser("start").add_argument("task")
     for action, argument in (("run", "task"), ("wait", "run_id"), ("fetch", "run_id")):
@@ -501,27 +704,34 @@ def main():
     args = parser.parse_args()
     if getattr(args, "timeout", None) is not None and args.timeout <= 0:
         parser.error("--timeout must be a positive number of seconds")
-    config = Path(args.config or "runrelay.json")
-    if args.config is None and not config.exists() and Path("agent-remote.json").is_file():
-        config = Path("agent-remote.json")
-    cfg_path = config.resolve()
+    cfg_path = Path(args.config or "runrelay.json").resolve()
     root = cfg_path.parent
     if args.action == "add-target":
         env = dict(item.split("=", 1) for item in args.env)
         env_exports(env, args.venv)
-        write_config(target_path(args.name), {"host": safe_name(args.host), "venv": args.venv, "env": env})
+        target = {"host": safe_name(args.host), "venv": args.venv, "env": env}
+        target.update(storage_options(args))
+        write_config(target_path(args.name), target)
         return
     if args.action == "init":
         init_project(args, cfg_path)
         return
     cfg = json.loads(cfg_path.read_text())
     name = args.target or cfg.get("target")
-    target = json.loads(target_path(name, existing=True).read_text()) if name else cfg
-    host, project = safe_name(target["host"]), safe_name(cfg["project"])
+    target = json.loads(target_path(name).read_text()) if name else cfg
+    root_setting = cfg.get("remote_root", target.get("remote_root", DEFAULT_REMOTE_ROOT))
+    if args.root_override is not None:
+        root_setting = args.root_override
+    retention = cfg.get("history_retention", target.get("history_retention", DEFAULT_HISTORY_RETENTION))
+    project = RemoteProject(
+        safe_name(target["host"]), safe_name(cfg["project"]), remote_root(root_setting), retention_seconds(retention)
+    )
+    if args.action == "history":
+        history(project, args.json)
+        return
     env = target.get("env", {})
     venv = target.get("venv")
     exports = env_exports(env, venv)
-    base = ".runrelay/" + project
     if args.action in ("files", "doctor", "start", "run"):
         includes = cfg["include"]
         if not isinstance(includes, list) or not includes or not all(isinstance(x, str) and x for x in includes):
@@ -537,26 +747,26 @@ def main():
                 raise ValueError("tasks must be a nonempty JSON object")
             for task_name in tasks:
                 task_command(tasks, task_name, files, exports)
-            check_remote_capabilities(host, exports, venv)
+            check_remote_capabilities(project, exports, venv)
             count = len(files[:-1].split(b"\0"))
-            print(f"OK: {host}, project {project}, {count} files")
+            print(f"OK: {project.host}, {project.directory}, {count} files, history {project.retention}s")
             return
         task = task_command(cfg["tasks"], args.task, files, exports)
-        rid = submit(root, files, host, project, args.task, task)
+        rid = submit(root, files, project, args.task, task)
         if args.action == "run":
-            sys.exit(wait_for_task(host, project, rid, args.output, args.timeout))
+            sys.exit(wait_for_task(project, rid, args.output, args.timeout))
         return
     if not valid_id(args.run_id):
         raise ValueError("Invalid run ID")
-    run = base + "/" + args.run_id
+    run = project.run_dir(args.run_id)
     if args.action == "fetch":
-        print(fetch_run(host, project, args.run_id, args.output))
+        print(fetch_run(project, args.run_id, args.output))
     elif args.action == "wait":
-        sys.exit(wait_for_task(host, project, args.run_id, args.output, args.timeout))
+        sys.exit(wait_for_task(project, args.run_id, args.output, args.timeout))
     elif args.action == "log":
-        ssh(host, inside_run(run, "tail -n 200 output.log"))
+        ssh(project.host, inside_run(run, "tail -n 200 output.log"))
     else:
-        state = read_state(host, run)
+        state = read_state(project.host, run)
         print(state)
         if args.action == "result":
             if state == "running":

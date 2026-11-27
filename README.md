@@ -96,6 +96,34 @@ runrelay --target staging run unit
 
 需要服务器就地读取大数据或使用专门环境时，配置远端路径并提前准备依赖即可。仓库也提供服务压测和性能分析的可选项目示例。[vLLM 与 Perfetto 示例](examples/vllm/README.md)
 
+## 远端同步目录
+
+默认将代码上传到 Linux 账号的 `~/.runrelay/<项目>/<运行ID>/src/`。服务器有专用数据盘时，可以给目标配置同步根目录和历史保留时间。例如，把同一台服务器上的多个项目放到 /mnt/ssd/runrelay 下：
+
+```bash
+runrelay add-target lab-ssd --host build-box --remote-root /mnt/ssd/runrelay --history-retention 6h
+runrelay --target lab-ssd doctor
+runrelay --target lab-ssd run unit
+runrelay --target lab-ssd history
+```
+
+已有目标可以直接编辑本机的 `~/.config/runrelay/targets/<目标名>.json`。项目的 `runrelay.json` 也支持可选的 `remote_root` 和 `history_retention`，同名设置以项目为准。`init` 接受同样的两个选项。根目录可以是绝对 Linux 路径、以 `~/` 开头的路径或相对远端登录目录的路径，支持空格。RunRelay 会在根目录下按项目和运行 ID 分开存放文件。
+
+查询历史、等待、看日志和下载诊断时使用提交时的目标、项目和根目录。之后修改了默认目录，也可以对单次命令指定旧路径，例如 `runrelay --remote-root /mnt/ssd/runrelay log <运行ID>`。这一全局选项放在子命令前。
+
+## 运行历史与保留时间
+
+```bash
+runrelay history
+runrelay history --json
+```
+
+新版本在远端按项目记录已启动的任务。历史按提交时间从新到旧列出运行 ID、任务、状态和退出码。JSON 同时提供主机、远端目录、UTC 提交时间、可确定的完成时间和过期时间。上传或连接失败且任务尚未启动的尝试由提交命令直接报告。新建历史之前的 RunRelay 快照仍可按原来的 ID 查询。
+
+默认在任务**结束后保存历史记录 1 小时**。每次提交使用当时生效的保留时间，可以填正整数秒数或 `30m`、`1h`、`7d`。运行中的任务一直可见。确认 runner 异常消失时，从首次观测到中断起计算保留期，报告的实际完成时间留空。
+
+执行 `history` 或提交新运行时，RunRelay 清理当前项目已到期的历史索引，空闲期间无需常驻进程。保留期作用于运行列表。源码快照、退出记录、远端日志、profile 和本机取回的诊断由使用者管理，过期后仍可在相同目录用运行 ID 读取已有文件。
+
 ## 提交、断线恢复与状态
 
 | 用途 | 命令 |
@@ -108,7 +136,7 @@ runrelay --target staging run unit
 | 读取一次状态及对应的命令退出码 | `runrelay result <运行ID>` |
 | 将当前诊断快照取回指定父目录 | `runrelay fetch <运行ID> --output ~/run-errors` |
 
-新运行存放在服务器登录账号的 `~/.runrelay/<项目>/<运行ID>/`，其中 `src/` 为本次源码快照。rsync 可以复用上一次上传的文件作为比对基础。旧运行保留，按服务器的空间预算清理。外部数据库、共享目录及端口的并发使用由项目安排。
+新运行存放在配置的远端根目录内，其中 `<项目>/<运行ID>/src/` 为本次源码快照。rsync 可以复用上一次上传的文件作为比对基础。旧运行保留，按服务器的空间预算清理。外部数据库、共享目录及端口的并发使用由项目安排。
 
 `start` 和 `run` 会先输出 ID，成功提交后任务在远端后台继续执行。SSH 准备或上传失败时，可根据本机标准错误中的阶段和原始错误修复。若启动后丢失确认，先用原目标和 ID 查询状态。断线、Ctrl-C 或 `run`、`wait` 的轮询超时后，可以用 `wait` 重连已提交任务。轮询间隔从 1 秒逐步增长到 15 秒。
 
@@ -132,18 +160,6 @@ runrelay --target staging run unit
 在客户端的项目会话中，可以把以下指令交给 Codex 或 Pi。
 
 > 修改本地代码，先用 runrelay files 核对上传清单，然后用 runrelay run unit 验证。若测试失败，读取本机 report.json、output.log 以及项目诊断，定位原因后修复重测。若 SSH 断开，用原目标和运行 ID 恢复 wait。完成后报告变更、最终运行 ID 和退出码。
-
-## 从 agent-remote 迁移
-
-新安装使用 `runrelay`。已有脚本引用 `agent-remote` 时，请将发布包中的兼容入口与主程序安装到同一目录。
-
-```bash
-install -m 755 agent-remote "$HOME/.local/bin/agent-remote"
-```
-
-默认优先读取项目的 `runrelay.json`，缺少时读取 `agent-remote.json`。同名目标优先使用新目录中的配置，缺少时读取旧的 `~/.config/agent-remote/targets/`。显式 `--config` 指定的文件按原路径使用。旧项目逐个迁移即可，也可保留已有字符串任务和内联 `host` 设置。
-
-查询已有 ID 时，优先使用新运行目录，缺少时查找同一主机和项目的 `~/.agent-remote/` 旧目录。旧运行的主日志、状态和已有退出码仍可取回。旧 vLLM 任务单独写出的辅助日志留在服务器原目录。原先 `init --vllm` 的流程已移至可选示例。[vLLM 迁移与使用方法](examples/vllm/README.md)
 
 ## 版本、测试与打包
 

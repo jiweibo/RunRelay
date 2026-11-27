@@ -1,3 +1,0 @@
-#!/bin/sh
-# Compatibility entry point for existing scripts.
-exec "$(dirname "$0")/runrelay" "$@"

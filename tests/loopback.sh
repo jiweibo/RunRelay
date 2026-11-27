@@ -90,7 +90,7 @@ TASK
 echo first >'scripts/value with spaces'
 cat > runrelay.json <<'JSON'
 {
-  "host": "loopback",
+  "target": "lab",
   "project": "ci",
   "include": ["scripts/"],
   "tasks": {
@@ -99,7 +99,9 @@ cat > runrelay.json <<'JSON'
   }
 }
 JSON
+"$cli" add-target lab --host loopback --remote-root "~/team's relay work"
 "$cli" doctor
+test "$("$cli" history --json)" = '[]'
 rid=$("$cli" start ok)
 "$cli" wait "$rid" --timeout 30
 test "$("$cli" status "$rid")" = 0
@@ -127,9 +129,47 @@ for path in reports:
     assert (path.parent / "output.log").read_text().splitlines() == ["later", "stderr marker"]
 PY
 "$cli" log "$rid" | grep -Fx first
-# Retained v0.1.001 snapshots and project config names remain readable after migration.
-mv -- runrelay.json agent-remote.json
-mv -- "$fixture/remote/.runrelay" "$fixture/remote/.agent-remote"
-test "$("${cli%/*}/agent-remote" status "$rid2")" = 37
-"$cli" log "$rid" | grep -Fx first
+base="$fixture/remote/team's relay work/ci"
+test -f "$base/$rid2/src/scripts/value with spaces"
+"$cli" history --json >"$fixture/history.json"
+python3 - "$fixture/history.json" "$rid" "$rid2" <<'PYH'
+import json
+from pathlib import Path
+import sys
+history = json.loads(Path(sys.argv[1]).read_text())
+assert [r["run_id"] for r in history] == [sys.argv[3], sys.argv[2]]
+assert [r["state"] for r in history] == ["failed", "succeeded"]
+assert [r["exit_code"] for r in history] == [37, 0]
+assert all(r["history_retention_seconds"] == 3600 and r["finished_at"] for r in history)
+PYH
+# Expire a history record without delaying the test or changing the system clock.
+echo "$(( $(date +%s) - 3601 )) 37" >"$base/.history/$rid2/end"
+test "$("$cli" --remote-root "$fixture/remote/other root" history --json)" = '[]'
+"$cli" history --json >"$fixture/history.json"
+python3 - "$fixture/history.json" "$rid" <<'PYH'
+import json, sys
+with open(sys.argv[1]) as f:
+    assert [r["run_id"] for r in json.load(f)] == [sys.argv[2]]
+PYH
+test ! -d "$base/.history/$rid2"
+test "$("$cli" result "$rid")" = 0
+test "$("$cli" status "$rid2")" = 37
+"$cli" log "$rid2" | grep -Fx later
+# A new submission prunes on its own. A project override applies to new runs.
+echo "$(( $(date +%s) - 3601 )) 0" >"$base/.history/$rid/end"
+python3 - <<'PYCFG'
+from pathlib import Path
+import json
+p = Path("runrelay.json")
+p.write_text(json.dumps({**json.loads(p.read_text()), "history_retention": "5m"}))
+PYCFG
+rid3=$("$cli" run ok --timeout 30)
+test ! -d "$base/.history/$rid"
+"$cli" history --json >"$fixture/history.json"
+python3 - "$fixture/history.json" "$rid3" <<'PYH'
+import json, sys
+with open(sys.argv[1]) as f:
+    record, = json.load(f)
+assert record["run_id"] == sys.argv[2] and record["history_retention_seconds"] == 300
+PYH
 echo "Loopback SSH integration passed"

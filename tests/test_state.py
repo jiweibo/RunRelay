@@ -20,6 +20,7 @@ class StateTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.run_dir = Path(tmp.name)
+        self.project = module.RemoteProject("lab", "test", module.remote_root("~/.runrelay"), 3600)
 
     def probe(self):
         return subprocess.check_output(
@@ -59,7 +60,7 @@ class StateTests(unittest.TestCase):
     def test_poll_timeout_limits_transport(self):
         with mock.patch.object(module, "read_state", side_effect=subprocess.TimeoutExpired("ssh", 2)) as probe:
             with self.assertRaisesRegex(ValueError, "timed out"):
-                module.wait_for_task("lab", "test", "rid", None, 2)
+                module.wait_for_task(self.project, "rid", None, 2)
             self.assertGreater(probe.call_args.args[-1], 0)
             self.assertLessEqual(probe.call_args.args[-1], 2)
 
@@ -67,5 +68,5 @@ class StateTests(unittest.TestCase):
         with mock.patch.object(module, "read_state", return_value="interrupted"):
             with mock.patch.object(module, "fetch_run", return_value=self.run_dir) as fetch:
                 with open(os.devnull, "w") as null, contextlib.redirect_stderr(null):
-                    self.assertEqual(module.wait_for_task("lab", "test", "rid", None, None), 125)
-                fetch.assert_called_once_with("lab", "test", "rid", None)
+                    self.assertEqual(module.wait_for_task(self.project, "rid", None, None), 125)
+                fetch.assert_called_once_with(self.project, "rid", None)
