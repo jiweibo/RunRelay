@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 
-VERSION = "v0.1.004"
+VERSION = "v0.1.005"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 

@@ -166,9 +166,36 @@ runrelay history --json
 - 项目可以将额外日志写入环境变量 `RUNRELAY_DIAGNOSTICS_DIR` 指向的远端绝对目录。例如在 pytest 任务中执行 `python -m pytest --junitxml="$RUNRELAY_DIAGNOSTICS_DIR/junit.xml"`。下载时按 ASCII 顺序选择该目录顶层最多 12 个普通文件，文件名须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，忽略符号链接。每个文件保留末尾最多 1 MiB，存放在本机快照的 `diagnostics/` 子目录。较大的结构化报告可能被截断，可查看 `report.json` 中的原始和下载字节数。
 - 默认父目录为 `~/.cache/runrelay/<主机>/<项目>/`，遵循 `XDG_CACHE_HOME`。使用 `--output` 可将快照放到源码工作树外的其他位置。`fetch` 可以在任务运行中使用，待完成后再取一次即可获得最终记录。
 
-在客户端的项目会话中，可以把以下指令交给 Codex 或 Pi。
+## 让 Codex 或 Pi 调用 RunRelay
 
-> 修改本地代码，先用 runrelay files 核对上传清单，然后用 runrelay run unit 验证。若测试失败，读取本机 report.json、output.log 以及项目诊断，定位原因后修复重测。若 SSH 断开，用原目标和运行 ID 恢复 wait。完成后报告变更、最终运行 ID 和退出码。
+仓库和源码包包含一份两者共用的 Agent Skill。它会引导 agent 从项目配置选择任务，在本地调用 RunRelay，保存运行 ID，并在断线或失败时恢复等待、读取诊断。Skill 运行在能使用 SSH 和 RunRelay 的客户端。[查看 SKILL.md](.agents/skills/runrelay/SKILL.md)
+
+在 RunRelay 仓库中启动 agent 时，可以通过项目目录 `.agents/skills/runrelay/` 发现它。若希望在自己的业务项目中也能使用，从 RunRelay 仓库或解压后的源码目录执行：
+
+```sh
+mkdir -p "$HOME/.agents/skills/runrelay"
+install -m 644 .agents/skills/runrelay/SKILL.md "$HOME/.agents/skills/runrelay/SKILL.md"
+```
+
+如果之前只通过 curl 安装了 CLI，也可以单独下载 Skill。下面的命令使用已登录、对仓库有读取权限的 GitHub CLI：
+
+```sh
+mkdir -p "$HOME/.agents/skills/runrelay"
+( set -e
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  gh api -H 'Accept: application/vnd.github.raw+json' \
+    repos/jiweibo/RunRelay/contents/.agents/skills/runrelay/SKILL.md > "$tmp"
+  install -m 644 "$tmp" "$HOME/.agents/skills/runrelay/SKILL.md"
+)
+```
+
+在包含 `runrelay.json` 的业务项目中开启新的 Codex 会话，或在 Pi 中执行 `/reload`，然后按下面的方式调用。将 `unit` 替换为该项目实际定义的任务名。
+
+| Agent | 输入示例 |
+|---|---|
+| Codex | `$runrelay 在项目配置的目标机运行 unit，失败时定位原因并修复重测。` |
+| Pi | `/skill:runrelay 在项目配置的目标机运行 unit，告诉我运行 ID 和结果。` |
 
 ## 版本、测试与打包
 

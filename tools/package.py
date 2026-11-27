@@ -21,7 +21,7 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     archive = args.output_dir / f"runrelay-{version}.zip"
     sources = [root / name for name in ("runrelay", "install.sh", "README.md",
-                                        "runrelay.json.example", "tools/package.py")]
+                                        "runrelay.json.example", ".agents/skills/runrelay/SKILL.md", "tools/package.py")]
     for pattern in ("examples/*/README.md", "examples/*/runrelay.json", "examples/*/*.sh",
                     "examples/*/*.sql", "examples/*/*.py", "tests/*.py", "tests/*.sh",
                     ".github/workflows/*.yml", "LICENSE*"):
