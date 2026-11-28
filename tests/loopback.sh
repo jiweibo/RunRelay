@@ -62,6 +62,21 @@ if [[ -f hold-ack && $SSH_ORIGINAL_COMMAND == *"UPLOAD %s"* ]]; then
     done
     exit "${PIPESTATUS[0]}"
 fi
+if [[ $SSH_ORIGINAL_COMMAND == *"ARTIFACT %s"* ]]; then
+    if [[ -f hold-artifact ]]; then
+        /bin/bash -c "$SSH_ORIGINAL_COMMAND" | {
+            IFS= read -r header
+            printf '%s\n' "$header"
+            head -c 262144
+            while [[ -f hold-artifact ]]; do sleep .05; done
+            cat
+        }
+        exit "${PIPESTATUS[0]}"
+    elif [[ -f capture-offset ]]; then
+        tee capture-offset | /bin/bash -c "$SSH_ORIGINAL_COMMAND"
+        exit "${PIPESTATUS[1]}"
+    fi
+fi
 exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"
 REMOTE
 } >"$fixture/remote-shell"
@@ -77,7 +92,7 @@ Host loopback
     GlobalKnownHostsFile /dev/null
     StrictHostKeyChecking yes
 CFG
-printf '#!/bin/bash\nif [[ -n ${TEST_RR_SSH_PID:-} && ${!#} == *"UPLOAD %%s"* ]]; then echo $$ >"$TEST_RR_SSH_PID"; fi\nexec %q -F %q "$@"\n' "$ssh_bin" "$fixture/client.conf" >"$fixture/bin/ssh"
+printf '#!/bin/bash\nif [[ -n ${TEST_RR_SSH_PID:-} && ( ${!#} == *"UPLOAD %%s"* || ${!#} == *"ARTIFACT %%s"* ) ]]; then echo $$ >"$TEST_RR_SSH_PID"; fi\nexec %q -F %q "$@"\n' "$ssh_bin" "$fixture/client.conf" >"$fixture/bin/ssh"
 chmod 700 "$fixture/bin/ssh" "$fixture/remote-shell"
 export PATH="$fixture/bin:$PATH" XDG_STATE_HOME="$fixture/state" XDG_CACHE_HOME="$fixture/cache" XDG_CONFIG_HOME="$fixture/config"
 "$sshd_bin" -D -e -f "$fixture/sshd.conf" 2>"$fixture/sshd.log" &
@@ -332,4 +347,62 @@ assert r["metrics"]["rate"]["candidate"] == {"median":94,"mad":0}
 PY
 echo changed >"$fixture/baseline/scripts/value with spaces"
 if "$cli" "${experiment[@]}" > /dev/null; then exit 1; else test "$?" -eq 1; fi
+# Publish a large file from a failed run. Diagnostics remain small and the
+# operator can first download only the summary.
+cat >scripts/publish.sh <<'TASK'
+set -eu
+mkdir -p "$RUNRELAY_ARTIFACTS_DIR/traces"
+printf 'kernelA 12 ms\n' >"$RUNRELAY_ARTIFACTS_DIR/hotspots.log"
+dd if=/dev/urandom of="$RUNRELAY_ARTIFACTS_DIR/traces/rank 0.bin" bs=1048576 count=3 status=none
+exit 17
+TASK
+python3 - <<'PY'
+import json
+from pathlib import Path
+p = Path("runrelay.json")
+cfg = json.loads(p.read_bytes())
+cfg["tasks"]["publish"] = "bash scripts/publish.sh"
+p.write_text(json.dumps(cfg))
+PY
+artid=$("$cli" run publish --output "$fixture/art-errors" --timeout 30) && rc=0 || rc=$?
+test "$rc" -eq 17
+test -z "$(find "$fixture/art-errors" -name '*.bin')"
+"$cli" artifacts list "$artid" --json >"$fixture/art-list.json"
+digest=$(python3 - "$fixture/art-list.json" <<'PY'
+import json, sys
+entries = json.load(open(sys.argv[1]))
+assert [e["name"] for e in entries] == ["hotspots.log", "traces/rank 0.bin"]
+assert entries[1]["size_bytes"] == 3 * 1048576
+print(entries[1]["sha256"])
+PY
+)
+dest="$fixture/art-downloads"
+summary=$("$cli" artifacts get "$artid" hotspots.log --output "$dest")
+test "$(cat "$summary")" = 'kernelA 12 ms'
+test ! -e "$dest/traces"
+
+# Let a real SSH transfer deliver a prefix, then hold the test connection so
+# we can cut it deterministically before the client receives the rest.
+touch "$fixture/remote/hold-artifact"
+TEST_RR_SSH_PID="$fixture/art-ssh.pid" "$cli" artifacts get "$artid" "traces/rank 0.bin" --output "$dest" &
+transfer=$!
+partial=
+for _ in {1..200}; do
+    for file in "$dest"/traces/.runrelay-*.part; do
+        if [[ -f $file ]] && (( $(stat -c %s -- "$file") >= 131072 )); then partial=$file; break; fi
+    done
+    [[ -n $partial ]] && break
+    sleep .05
+done
+test -n "$partial"
+kill -KILL "$(cat "$fixture/art-ssh.pid")"
+if wait "$transfer"; then echo "Expected interrupted artifact transfer" >&2; exit 1; fi
+rm "$fixture/remote/hold-artifact"
+test ! -e "$dest/traces/rank 0.bin"
+offset=$(stat -c %s -- "$partial")
+touch "$fixture/remote/capture-offset"
+got=$("$cli" artifacts get "$artid" "traces/rank 0.bin" --sha256 "$digest" --output "$dest")
+test "$(cat "$fixture/remote/capture-offset")" = "$offset"
+test ! -e "$partial"
+cmp -- "$got" "$base/$artid/artifacts/traces/rank 0.bin"
 echo "Loopback SSH integration passed"

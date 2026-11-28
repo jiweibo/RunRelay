@@ -6,7 +6,7 @@ RunRelay 让你在 macOS 或 Linux 上编辑代码，用一条命令把选定的
 
 每次新运行都有独立的源码目录和运行 ID。本地改动可以直接验证，无需先提交或推送到 Git。服务器通过 SSH 接收文件和命令，无需常驻 RunRelay 服务；任务依赖、模型及数据可以预先放在内网。普通 Bash 脚本即可接入；仓库也提供一个完整的 vLLM 压测与 Perfetto 分析示例。[示例说明](examples/vllm/README.md)
 
-[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
+[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
 
 ## 安装依赖
 
@@ -138,7 +138,7 @@ runrelay --target staging run unit
 
 ## 复用远端已有仓库
 
-**v0.1.007 可以在服务器已有仓库中运行测试；全新提交仍需 rsync。** 默认流程会向本次运行的 `src/` 上传清单文件，可用上次运行的快照复用相同文件。`remote_root` 控制运行数据的存放位置，任务的 `cwd` 只接受快照内的相对路径。
+**当前版本可以在服务器已有仓库中运行测试；全新提交仍需 rsync。** 默认流程会向本次运行的 `src/` 上传清单文件，可用上次运行的快照复用相同文件。`remote_root` 控制运行数据的存放位置，任务的 `cwd` 只接受快照内的相对路径。
 
 如果应用已经部署在 `/srv/git/app`，可以在一个小型本地 Git 项目中只上传入口脚本，让它进入已有仓库。以下示例假定远端项目有 `scripts/test.sh`，且服务器已安装 Git。
 
@@ -182,6 +182,29 @@ runrelay run unit
 | `doctor` 报 SSH 登录失败 | 用相同别名执行 `ssh -o BatchMode=yes build-box true`，检查主机指纹和 ssh-agent 中的密钥。 |
 | `doctor` 报 rsync 参数不可用 | 在报错的一端检查 `rsync --version` 和 PATH。远端以 SSH 登录环境中的 rsync 为准。 |
 | 本机改动在远端没有生效 | 用 `files` 检查上传清单，用 `inspect RUN_ID --json` 核对文件摘要。对于 Python 项目，还可在任务里打印实际导入模块的 `__file__`。 |
+
+## 按需下载产物
+
+从 v0.1.008 开始，远端任务可将报告、构建产物或 profile trace 发布到 `$RUNRELAY_ARTIFACTS_DIR`。每次运行都有独立的目录。`run`、`wait` 和 `fetch` 继续按原规则取回诊断，大产物仅在执行 `artifacts get` 时传输。
+
+例如，任务已生成 `report.json` 时，可以这样发布。用点开头的临时文件写完再重命名，Agent 在任务运行期间也能列出已完成的文件。
+
+```sh
+mkdir -p "$RUNRELAY_ARTIFACTS_DIR/reports"
+cp report.json "$RUNRELAY_ARTIFACTS_DIR/reports/.summary.tmp"
+mv "$RUNRELAY_ARTIFACTS_DIR/reports/.summary.tmp" "$RUNRELAY_ARTIFACTS_DIR/reports/summary.json"
+```
+
+在客户端用运行 ID 查询和下载。清单按名称排序，JSON 每项包含相对路径 `name`、字节数 `size_bytes` 和 `sha256`。首次查询会在服务器读取文件计算摘要，后续查询可复用缓存。成功和失败的运行均可查询，旧运行没有发布目录时返回空清单。
+
+```sh
+runrelay artifacts list "$rid" --json
+runrelay artifacts get "$rid" reports/summary.json --output ./downloads
+```
+
+- **选取文件。** 上例将验证后的文件保存到 `./downloads/reports/summary.json`，并将本地路径输出到标准输出。省略 `--output` 时使用 `~/.cache/runrelay/<主机>/<项目>/<运行ID>/artifacts/`，遵循 `XDG_CACHE_HOME`。本地输出目录需支持文件锁和硬链接，例如 APFS 或 ext4 上的目录。清单包含产物目录下的普通文件，跳过符号链接和点开头的路径。
+- **中断后续传。** 在相同输出目录重试同一条 `get` 命令，CLI 会从已保存的字节位置继续。部分数据保存在目标文件旁的隐藏 `.runrelay-*.part` 中，下载结束时核对完整长度、SHA-256 和 SSH 退出状态后才发布文件。远端内容发生变化时会按新摘要重新下载。确认不再续传且没有进行中的下载时，可删除遗留的部分文件。
+- **固定版本。** 在 `get` 命令后加 `--sha256 "$digest"` 可要求下载先前清单中的那个版本。目标文件已存在且摘要相同时直接返回其路径；同名文件内容不同时会提示选择其他输出目录。
 
 ## 性能实验
 

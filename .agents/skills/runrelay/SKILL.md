@@ -1,6 +1,6 @@
 ---
 name: runrelay
-description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, resume a run ID, inspect uploaded sources, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
+description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
 ---
 
 # RunRelay
@@ -42,3 +42,9 @@ Use `runrelay inspect RUN_ID --json` to identify the uploaded file digests, task
 Use the same project, target and root to run `runrelay compare BASELINE_ID CANDIDATE_ID --json --check`. Check `files` and `changes` when explaining what changed. Read the per-metric values, units, directions and thresholds. Exit 0 means the configured checks passed, 2 means a measured regression, and 3 means the report is inconclusive. Exit 1 reports an operational error. Report missing metrics or mismatched conditions from `reasons`. For an optimization request, verify the candidate with the original measured workload and report both IDs with the result.
 
 For repeated performance validation, choose the two local Git source directories and use `runrelay experiment TASK --baseline BASE_DIR --candidate CANDIDATE_DIR --rounds 5 --experiment-id KEY --json --check`. Use the candidate project configuration for both arms. Keep the same inputs and experiment ID across disconnects. Report each metric's raw observations, median and median absolute deviation, and cite the relevant run IDs. An inconclusive result can reflect measurements on both sides of the threshold or different workload conditions.
+
+## Retrieve a remote artifact
+
+Use `runrelay artifacts list RUN_ID --json` on the original target to see the published names, byte sizes and SHA-256 digests. An empty list means this run has no published files. For a profile, read the small hotspot summary first, then select the trace named in the relevant section.
+
+Use `runrelay artifacts get RUN_ID NAME --output DIRECTORY --sha256 DIGEST` with the relative name and digest from the listing. Quote names containing spaces. The command prints the verified local path and preserves nested directories. After a disconnect repeat the command with the same output directory to resume. If the digest changed, inspect the new listing before selecting a version. Report the run ID, artifact name and local path.

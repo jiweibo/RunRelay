@@ -6,7 +6,13 @@ mode=${1:-bench}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 port=${PORT:-18901}
 base="http://127.0.0.1:$port"
-out=$(mktemp -d "$PWD/../vllm-$mode.XXXXXXXX")
+# Keep originals and published hard links on one filesystem, including large traces.
+artifact_dir=${RUNRELAY_ARTIFACTS_DIR:-}
+if [[ -n $artifact_dir ]]; then
+    out=$(mktemp -d "$artifact_dir/.vllm-$mode.XXXXXXXX")
+else
+    out=$(mktemp -d "$PWD/../vllm-$mode.XXXXXXXX")
+fi
 name="test-${out##*/}"
 echo "Artifacts: $out"
 export HF_HUB_OFFLINE=1
@@ -31,7 +37,22 @@ publish_logs() {
     done
 }
 
+publish_artifacts() {
+    [[ -n $artifact_dir ]] || return 0
+    local stage file
+    stage=$(mktemp -d "$artifact_dir/.publish.XXXXXXXX") || return 1
+    for file in measure.json hotspots.log; do
+        [[ -f "$out/$file" && ! -L "$out/$file" ]] || continue
+        ln -- "$out/$file" "$stage/$file" || return 1
+    done
+    if [[ -d "$out/traces" ]]; then
+        cp -al -- "$out/traces" "$stage/traces" || return 1
+    fi
+    mv -T -- "$stage" "$artifact_dir/vllm"
+}
+
 cleanup() {
+    local rc=$?
     if [[ -n ${pid:-} ]]; then
         kill -TERM -- "-$pid" 2>/dev/null || true
         for _ in {1..20}; do
@@ -42,6 +63,11 @@ cleanup() {
         wait "$pid" 2>/dev/null || true
     fi
     publish_logs || echo "Could not publish diagnostic logs; originals remain in $out" >&2
+    if ! publish_artifacts; then
+        echo "Could not publish artifacts; originals remain in $out" >&2
+        if (( rc == 0 )); then rc=1; fi
+    fi
+    exit "$rc"
 }
 pid=
 trap cleanup EXIT
@@ -104,7 +130,9 @@ if [[ $mode == profile ]]; then
     traces=("$out"/traces/**/*.json "$out"/traces/**/*.json.gz)
     (( ${#traces[@]} )) || { echo "No profiler trace under $out/traces" >&2; exit 1; }
     for trace in "${traces[@]}"; do
-        printf '\nTrace: %s\n' "$trace" >>"$out/hotspots.log"
+        trace_name=$trace
+        if [[ -n $artifact_dir ]]; then trace_name="vllm/${trace#"$out"/}"; fi
+        printf '\nTrace: %s\n' "$trace_name" >>"$out/hotspots.log"
         trace_processor_shell -q "$script_dir/hotspots.sql" "$trace" >>"$out/hotspots.log" 2>&1 || {
             tail -c 8192 -- "$out/hotspots.log" >&2
             exit 1

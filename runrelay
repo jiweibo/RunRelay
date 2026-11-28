@@ -2,6 +2,7 @@
 """RunRelay runs project tasks on a Linux host over SSH and brings diagnostics back."""
 import argparse
 import datetime
+import fcntl
 import hashlib
 import io
 import json
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 
-VERSION = "v0.1.007"
+VERSION = "v0.1.008"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -401,6 +402,209 @@ def fetch_run(project, rid, output=None):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+# Keep the file descriptor open from identification through delivery. The
+# checksum cache is disposable: archived, read-only runs also work without it.
+ARTIFACT_SCRIPT = r'''
+set -euo pipefail
+export LC_ALL=C TZ=UTC0
+umask 077
+cd -P -- "$1"
+action=$2
+root=$PWD/artifacts
+if [[ $action == list && ! -e artifacts && ! -L artifacts ]]; then exit 0; fi
+[[ ! -L artifacts && -d artifacts ]] || { echo "Artifact directory unavailable" >&2; exit 1; }
+cd -P -- artifacts
+[[ $PWD == "$root" ]] || exit 1
+cache=../.artifact-hashes
+cache_ok=false
+if [[ ! -L $cache ]] && { [[ -d $cache ]] || mkdir -p -- "$cache" 2>/dev/null; }; then
+    cache_ok=true
+fi
+
+stamp() { stat -Lc '%s:%d:%i:%y:%z' -- /proc/self/fd/3; }
+identify() {
+    local name=$1 resolved key cached='' tmp
+    [[ -f $name && ! -L $name ]] || { echo "Artifact is not a regular file" >&2; return 1; }
+    exec 3<"$name"
+    IFS= read -r -d '' resolved < <(readlink -z -- /proc/self/fd/3)
+    [[ $resolved == "$root/$name" && -f /proc/self/fd/3 ]] ||
+        { echo "Artifact path contains a link or was replaced" >&2; return 1; }
+    before=$(stamp)
+    size=${before%%:*}
+    key=$(printf '%s' "$before" | sha256sum)
+    key=$cache/${key%% *}
+    if $cache_ok && [[ -f $key && ! -L $key ]]; then IFS= read -r cached <"$key" || cached=''; fi
+    if [[ $cached =~ ^[0-9a-f]{64}$ ]]; then
+        digest=$cached
+    else
+        digest=$(sha256sum </proc/self/fd/3)
+        digest=${digest%% *}
+    fi
+    [[ $(stamp) == "$before" ]] || { echo "Artifact changed while hashing" >&2; return 1; }
+    if $cache_ok && [[ $digest != "$cached" ]] && tmp=$(mktemp -- "$cache/.tmp.XXXXXXXX" 2>/dev/null); then
+        { printf '%s\n' "$digest" >"$tmp" && mv -fT -- "$tmp" "$key"; } || rm -f -- "$tmp"
+    fi
+}
+
+if [[ $action == list ]]; then
+    find . -mindepth 1 -name '.*' -prune -o -type f -print0 |
+    while IFS= read -r -d '' file; do
+        name=${file#./}
+        identify "$name"
+        printf '%s\0%s\0%s\0' "$name" "$size" "$digest"
+    done
+else
+    name=$3
+    case "/$name/" in */.*|*//*) echo "Invalid artifact name" >&2; exit 1;; esac
+    identify "$name"
+    printf 'ARTIFACT %s %s\n' "$size" "$digest"
+    # EOF means the local file is already complete or the client disconnected.
+    IFS= read -r offset || exit 0
+    [[ $offset =~ ^(0|[1-9][0-9]*)$ ]] && (( offset <= size )) || exit 1
+    dd if=/proc/self/fd/3 bs=1048576 iflag=skip_bytes,count_bytes skip="$offset" count="$((size-offset))" status=none
+    [[ $(stamp) == "$before" ]] || { echo "Artifact changed during download" >&2; exit 1; }
+fi
+'''
+
+
+def artifact_parts(name):
+    parts = name.split("/")
+    if "\0" in name or any(not part or part.startswith(".") for part in parts):
+        raise ValueError("Use the relative name shown by artifacts list")
+    return parts
+
+
+def list_artifacts(project, rid):
+    command = bash_command(ARTIFACT_SCRIPT, project.run_dir(rid), "list")
+    try:
+        data = ssh(project.host, command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).stdout
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Could not list artifacts for {rid} (SSH exit {exc.returncode})") from exc
+    rows = []
+    for raw, size, digest in nul_fields(data, 3, "artifact listing"):
+        name = os.fsdecode(raw)
+        artifact_parts(name)
+        if not size.isdigit() or not re.fullmatch(b"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid artifact listing")
+        rows.append({"name": name, "size_bytes": int(size), "sha256": digest.decode("ascii")})
+    return sorted(rows, key=lambda row: row["name"])
+
+
+@contextmanager
+def artifact_parent(root, parents):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        for part in parents:
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def hash_stream(stream):
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest
+
+
+def existing_artifact(parent, name, size, checksum):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as existing:
+        info = os.fstat(fd)
+        if (stat.S_ISREG(info.st_mode) and info.st_size == size and
+                hash_stream(existing).hexdigest() == checksum):
+            return True
+    raise ValueError(f"Destination already exists with different contents: {name!r}")
+
+
+def receive_artifact(client, parent, name, size, checksum):
+    # Bind resume data to both the local filename and the remote content.
+    key = hashlib.sha256(os.fsencode(name) + b"\0" + checksum.encode("ascii")).hexdigest()
+    part = ".runrelay-" + key + ".part"
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(part, flags, 0o600, dir_fd=parent)
+    with os.fdopen(fd, "r+b") as output:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f"Download already in progress: {name!r}") from exc
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Invalid partial artifact file")
+        if info.st_size > size:
+            output.truncate(0)
+        digest = hash_stream(output)
+        offset = output.tell()
+        if offset:
+            print(f"Resuming at byte {offset} of {size}", file=sys.stderr)
+        client.stdin.write(f"{offset}\n".encode("ascii"))
+        client.stdin.close()
+        remaining = size - offset
+        while remaining:
+            block = client.stdout.read1(min(1024 * 1024, remaining))
+            if not block:
+                raise ValueError("Artifact transfer interrupted; repeat the same get command to resume")
+            output.write(block)
+            digest.update(block)
+            remaining -= len(block)
+        if client.stdout.read(1) or client.wait():
+            raise ValueError("Artifact transfer was not confirmed; repeat the same get command to resume")
+        if digest.hexdigest() != checksum:
+            os.unlink(part, dir_fd=parent)
+            raise ValueError("Artifact SHA-256 mismatch; partial discarded. Retry the download.")
+        output.flush()
+        os.fsync(fd)
+        # No-clobber publication even if another process created the destination.
+        try:
+            os.link(part, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        except FileExistsError:
+            if not existing_artifact(parent, name, size, checksum):
+                raise
+        os.unlink(part, dir_fd=parent)
+
+
+def get_artifact(project, rid, name, output=None, expected_sha256=None):
+    parts = artifact_parts(name)
+    if expected_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256):
+        raise ValueError("--sha256 requires a 64-digit hexadecimal SHA-256")
+    if output is None:
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        output = cache / "runrelay" / project.host / project.name / rid / "artifacts"
+    root = Path(output).expanduser().resolve()
+    command = bash_command(ARTIFACT_SCRIPT, project.run_dir(rid), "get", name)
+    with subprocess.Popen(ssh_argv(project.host, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+        try:
+            match = re.fullmatch(rb"ARTIFACT ([0-9]{1,19}) ([0-9a-f]{64})\n", client.stdout.readline(128))
+            if not match:
+                raise ValueError(f"Could not identify artifact {name!r} in run {rid}")
+            size, checksum = int(match[1]), match[2].decode("ascii")
+            if expected_sha256 is not None and checksum != expected_sha256.lower():
+                raise ValueError("Remote artifact SHA-256 differs from the requested digest")
+            with artifact_parent(root, parts[:-1]) as parent:
+                if existing_artifact(parent, parts[-1], size, checksum):
+                    client.stdin.close()
+                    if client.wait():
+                        raise ValueError("SSH connection closed before verification completed")
+                else:
+                    receive_artifact(client, parent, parts[-1], size, checksum)
+        finally:
+            if client.poll() is None:
+                client.kill()
+    return root.joinpath(*parts)
+
+
 @contextmanager
 def submission_step(stage, host, rid):
     try:
@@ -506,7 +710,8 @@ if ! { mkdir -- "$entry" && { printf '%s\n' "$1" && cat metadata.json; } >"$entr
     exit 125
 fi
 export RUNRELAY_DIAGNOSTICS_DIR="$PWD/diagnostics"
-(mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" && cd src && bash -c "$runrelay_command")
+export RUNRELAY_ARTIFACTS_DIR="$PWD/artifacts"
+(mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" "$RUNRELAY_ARTIFACTS_DIR" && cd src && bash -c "$runrelay_command")
 rc=$?
 # Commit the authoritative result before caching it in history. If the worker
 # stops between these writes, both history and wait can still use the exit file.
@@ -867,12 +1072,12 @@ def receipt_block(stream):
     return data
 
 
-def nul_fields(data, width):
+def nul_fields(data, width, label="receipt inventory"):
     if data is None or (data and not data.endswith(b"\0")):
-        raise ValueError("Incomplete receipt inventory")
+        raise ValueError(f"Incomplete {label}")
     parts = data.split(b"\0")[:-1]
     if len(parts) % width:
-        raise ValueError("Invalid receipt inventory")
+        raise ValueError(f"Invalid {label}")
     return (parts[index:index + width] for index in range(0, len(parts), width))
 
 
@@ -1276,6 +1481,16 @@ def main():
     subs.add_parser("doctor", help="check manifest, transport tools and target environment")
     listing = subs.add_parser("history", help="list this project's retained runs, newest first")
     listing.add_argument("--json", action="store_true", help="print machine-readable run records")
+    artifacts = subs.add_parser("artifacts", help="list or retrieve published remote files")
+    operations = artifacts.add_subparsers(dest="artifact_action", required=True)
+    ls = operations.add_parser("list", help="list artifact names, byte counts and SHA-256")
+    ls.add_argument("run_id")
+    ls.add_argument("--json", action="store_true")
+    get = operations.add_parser("get", help="download one artifact with resume and SHA-256 verification")
+    get.add_argument("run_id")
+    get.add_argument("name", help="relative path from artifacts list")
+    get.add_argument("--sha256", help="require the digest from an earlier listing")
+    get.add_argument("--output", type=Path, help="local parent directory (preserves the artifact path)")
     inspect = subs.add_parser("inspect", help="show a run's pre-launch source, settings, state and metrics")
     inspect.add_argument("run_id")
     compare = subs.add_parser("compare", help="compare baseline and candidate run receipts and metrics")
@@ -1406,7 +1621,18 @@ def main():
     if not valid_id(args.run_id):
         raise ValueError("Invalid run ID")
     run = project.run_dir(args.run_id)
-    if args.action == "fetch":
+    if args.action == "artifacts":
+        if args.artifact_action == "get":
+            print(get_artifact(project, args.run_id, args.name, args.output, args.sha256))
+        else:
+            rows = list_artifacts(project, args.run_id)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                print("BYTES  SHA256  NAME")
+                for row in rows:
+                    print(f"{row['size_bytes']}  {row['sha256']}  {json.dumps(row['name'])}")
+    elif args.action == "fetch":
         print(fetch_run(project, args.run_id, args.output))
     elif args.action == "wait":
         sys.exit(wait_for_task(project, args.run_id, args.output, args.timeout))
