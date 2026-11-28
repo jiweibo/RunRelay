@@ -38,7 +38,10 @@ class VendorBundleTests(unittest.TestCase):
         binary.chmod(0o755)
         (self.vendor / "folder").mkdir()
         (self.vendor / "link").symlink_to(binary.name)
-        rr["pack_vendor"](self.vendor, self.archive)
+        # macOS temporary paths often start with /var, a symlink to /private/var.
+        alias = self.root / "source-alias"
+        alias.symlink_to(self.vendor, target_is_directory=True)
+        rr["pack_vendor"](alias, self.archive)
         data = self.archive.read_bytes()
         os.utime(binary, (0, 0))
         rr["pack_vendor"](self.vendor, self.archive)
