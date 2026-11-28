@@ -20,7 +20,7 @@ profile_id=$(runrelay run profile)
 
 `gpu-lab` 是 Mac 上的 SSH 别名。已有目标也可以用 `runrelay --target 已有目标 run bench` 选择，确保它提供 MODEL_DIR 和 vllm 命令。doctor 检查通用执行环境。先跑 bench 可验证模型加载和客户端参数，再跑 profile 验证采集接口。使用租用的 GPU 或作业调度系统时，需在已有分配内运行。
 
-示例配置从 v0.1.012 起为 bench 和 profile 声明同一组 `gpu0`、`port:18901`。若改用其他卡或修改 `PORT`，请同步更新两个任务的资源名称及实际设备、端口设置。运行期间可用 `runrelay resources` 查看持有者和运行 ID。在 Slurm 上请使用计算节点分配的 GPU 和端口。[共享 GPU 与 Slurm 配置](../../README.md#共享-gpu-与命名资源)
+示例配置从 v0.1.012 起为 bench 和 profile 声明同一组 `gpu0`、`port:18901`。若改用其他卡或修改 `PORT`，请同步更新两个任务的资源名称及实际设备、端口设置。运行期间可用 `runrelay resources` 查看持有者和运行 ID。在 Slurm 上请使用计算节点分配的 GPU 和端口。[共享 GPU 与 Slurm 配置](../../README.zh-CN.md#共享-gpu-与命名资源)
 
 ## 放进自己的 Git 项目
 
