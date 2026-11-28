@@ -8,6 +8,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
       - name: Prepare SSH and offline build test dependencies
         run: |
           sudo apt-get update -qq
@@ -27,6 +30,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
       - name: Verify local project setup
         run: |
           cli="$PWD/runrelay"
@@ -40,7 +46,9 @@ jobs:
           "$cli" add-target ci --host loopback
           test "$("$cli" files)" = scripts/smoke.sh
       - name: Prepare Linux wheels from macOS
-        run: python3 -m unittest discover -s tests -p 'test_wheelhouse.py' -v
+        run: |
+          python3 -m unittest discover -s tests -p 'test_wheelhouse.py' -v
+          python3 -m unittest discover -s tests -p 'test_uv.py' -v
       - uses: actions/setup-go@v6
         with:
           go-version: '1.24.x'

@@ -162,6 +162,35 @@ runrelay --config wheel-check.json log "$rid"
 - **安装和重试。** `prepare` 输出包清单的 SHA-256。`install` 通过 SSH 发送远端缺少的 wheel，核验摘要后在独立虚拟环境中执行 `pip install --no-index --require-hashes` 和 `pip check`。成功后 stdout 仅输出远端环境绝对路径。项目有专用 `env` 或存储根目录时，可以只将原目标配置中的 `venv` 改成该路径，保留其余设置。
 - **复用和保留。** `runrelay deps install ../wheelhouse-idna --json` 可查看 `venv`、`reused`、`uploaded_wheels` 和 `uploaded_bytes`。同一远端账号和 `remote_root` 下的项目按 SHA-256 共享 wheel。重试会跳过已完整接收的 wheel。同一包和解释器可直接复用已安装环境。缓存位于 `<remote_root>/.deps/wheelhouse/`，独立于运行历史的保留时间。请把已发布的虚拟环境视为只读，依赖变更后用新的输出目录准备并安装新包。
 
+### 从 uv 项目准备 wheelhouse
+
+从 v0.1.011 起，含有 `pyproject.toml` 和 `uv.lock` 的项目可以直接准备依赖。办公网客户端需要支持 `uv export --format pylock.toml` 的 uv，以及上述 wheelhouse 客户端依赖。在 macOS 上可以用 `brew install uv`。服务器沿用 Python、pip 和 venv，uv 只在客户端运行。[uv 安装文档](https://docs.astral.sh/uv/getting-started/installation/)
+
+在已配置 RunRelay 的项目中执行。省略 `--lock` 时会从当前目录向上寻找 `uv.lock`。需要指定其他项目时使用 `--project DIR`，也可以显式传入 `--lock path/to/uv.lock`。项目的首次锁定和后续依赖更新使用 `uv lock`。
+
+```sh
+# 保存目标 Linux 的 Python 版本、ABI 和兼容标签
+runrelay deps probe > linux-python.json
+
+# 读取现有 uv.lock，为目标打包运行依赖
+bundle_id=$(runrelay deps prepare --locked --no-dev \
+  --target-info linux-python.json --output ../uv-wheels)
+
+# 在远端离线安装，返回的 venv 可直接用于 RunRelay 目标
+runrelay deps install ../uv-wheels --sha256 "$bundle_id" --json
+```
+
+| 需求 | 用法 |
+| --- | --- |
+| 沿用项目的默认依赖组 | 省略组参数。uv 按项目配置选择默认组，通常包含 `dev`。 |
+| 选择可选功能、测试组或工作区成员 | 例如 `--extra cuda --group test`、`--only-group docs` 或 `--package worker --no-dev`。这些选择交给 `uv export`，可重复传入 `--group` 和 `--extra`。 |
+| 检查锁文件是否最新 | 默认使用 `--locked`。清单与锁不一致时准备失败。显式使用 `--frozen` 可按现有锁导出，跳过新鲜度检查。 |
+| 办公网客户端也断网 | 使用 `--offline`。HTTP(S) 下载的原始 wheel 按 SHA-256 缓存在 `$XDG_CACHE_HOME/runrelay/uv-wheels`，默认位于 `~/.cache/runrelay/uv-wheels`。也可传入 `--wheel-dir ../uv-wheels/wheels` 从已有 wheelhouse 取包。冷缓存、缺文件或校验失败都会报告具体的 wheel。 |
+
+RunRelay 按远端的 Python 版本、Linux 架构和 ABI 从 uv 导出的候选 wheel 中选择文件，使用锁定来源和 SHA-256 下载并校验。客户端用 pip 获取具体的 wheel URL，需要认证的下载可使用该主机的 `.netrc` 或提供 `--wheel-dir`。本地 find-links 的哈希由 uv 导出时计算。包清单记录原始 `uv.lock` 的 SHA-256 和组选择；安装和远端缓存复用沿用 `deps install`。
+
+项目本身和 workspace 成员随源码同步。所选第三方依赖需要有兼容目标的 wheel。Git、仅源码分发或外部目录依赖可先在兼容环境构建 wheel，并将其作为项目的锁定来源。客户端的 RunRelay 缓存保存完整 wheel，与 uv 自己的缓存分别管理。
+
 ## Go 和 Rust 离线构建
 
 从 v0.1.010 起，办公网客户端可以用 Go 或 Cargo 将第三方依赖源码打成 vendor 包。服务器通过 SSH 接收一次，之后多个任务可以复用。编译发生在目标 Linux 上，因此两端可以使用不同的 CPU 架构。
@@ -335,6 +364,6 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 python3 tools/package.py --output-dir ../dist
 ```
 
-版本格式为 `v0.1.xxx`，打包命令生成对应的 `runrelay-v0.1.xxx.zip`。Linux 上安装 OpenSSH 服务端、rsync、Python pip、venv、libseccomp2、Go、Cargo、rustc 和 C 链接器后，还可执行 `bash tests/loopback.sh`。临时回环 SSH 服务会验证真实传输、诊断、提交恢复和多轮实验，并在禁止构建进程联网时验证 wheelhouse 安装、Go 和 Rust 离线编译及缓存复用。macOS CI 检查项目初始化、文件清单、Linux wheel 选择，以及 Go 和 Rust vendor 包准备。[测试工作流](.github/workflows/test.yml)
+版本格式为 `v0.1.xxx`，打包命令生成对应的 `runrelay-v0.1.xxx.zip`。Linux 上安装 OpenSSH 服务端、rsync、Python pip、venv、libseccomp2、uv、Go、Cargo、rustc 和 C 链接器后，还可执行 `bash tests/loopback.sh`。临时回环 SSH 服务会验证真实传输、诊断、提交恢复和多轮实验，并在禁止构建进程联网时验证 wheelhouse 安装、Go 和 Rust 离线编译及缓存复用。macOS CI 检查项目初始化、文件清单、Linux wheel 选择，以及 Go 和 Rust vendor 包准备。[测试工作流](.github/workflows/test.yml)
 
 **许可证状态**　当前仓库尚未声明开源许可证。

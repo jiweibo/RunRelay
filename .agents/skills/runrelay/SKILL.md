@@ -1,6 +1,6 @@
 ---
 name: runrelay
-description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse or build Go and Rust projects with offline vendor bundles, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
+description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse from pinned requirements or uv.lock, or build Go and Rust projects with offline vendor bundles, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
 ---
 
 # RunRelay
@@ -21,6 +21,8 @@ On v0.1.009 or newer, select the intended Linux target and CPython interpreter. 
 Run `runrelay deps prepare --target-info PROFILE.json --lock REQUIREMENTS.lock --output NEW_DIRECTORY` on the client. Keep the output outside the source sync scope and save its stdout bundle digest. For a prebuilt local wheel collection, add `--wheel-dir DIRECTORY`. Missing compatible wheels must be built or obtained for the target Linux ABI.
 
 Run `runrelay deps install DIRECTORY --sha256 DIGEST --json` and read the returned absolute `venv` path. Use that path in the intended target's `venv` setting or register a separate target on the same host, carrying over necessary environment and storage settings. Verify by running the requested project task under that target. If interrupted, retry the same bundle and digest. Report the bundle ID, venv path, and the task's outcome.
+
+For uv projects on v0.1.011 or newer, use `runrelay deps prepare --project PROJECT --target-info PROFILE.json --output NEW_DIRECTORY`. It discovers the existing `uv.lock` and checks freshness by default. Select the requested `--group`, `--extra` or `--package`; preserve uv's default groups unless the task calls for `--no-dev` or another selection. Use `--frozen` only when the intended input is the existing lock regardless of manifest changes. For an offline client, use `--offline` with RunRelay's verified wheel cache or pass `--wheel-dir PREVIOUS_BUNDLE/wheels`. Install with the bundle digest as above. Include workspace member sources in the normal project upload.
 
 ## Build Go or Rust with offline dependencies
 

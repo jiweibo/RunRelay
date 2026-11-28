@@ -4,7 +4,7 @@
 set -euo pipefail
 cli=$(cd "$(dirname "$0")/.." && pwd)/runrelay
 sshd_bin=${SSHD_BIN:-/usr/sbin/sshd}
-for program in go cargo rustc git ssh ssh-keygen rsync python3 "$sshd_bin"; do
+for program in uv go cargo rustc git ssh ssh-keygen rsync python3 "$sshd_bin"; do
     command -v "$program" >/dev/null || { echo "Missing dependency: $program" >&2; exit 1; }
 done
 # Select actual toolchain binaries before the server switches to a temporary HOME.
@@ -481,5 +481,21 @@ cfg.write_text(json.dumps(data))
 PY
 wheel_rid=$("$cli" --target wheel-lab run wheel-test --timeout 30)
 "$cli" --target wheel-lab log "$wheel_rid" | grep -Fx 'wheelhouse OK'
+# The office-side index is stopped before the offline bundle goes over SSH.
+uv_demo="$fixture/uv-demo"
+python3 "$(dirname "$cli")/tests/test_uv.py" --http-fixture "$uv_demo" "$fixture/wheel-demo/linux.json"
+uv_args=(deps install "$uv_demo/offline" --sha256 "$(cat "$uv_demo/id")" --python "$fixture/offline-python" --json)
+"$cli" "${uv_args[@]}" >"$uv_demo/first.json"
+"$cli" "${uv_args[@]}" >"$uv_demo/second.json"
+python3 - "$uv_demo" <<'PYUV'
+import json, subprocess, sys
+from pathlib import Path
+from shlex import join
+root = Path(sys.argv[1])
+first, second = [json.loads((root / name).read_bytes()) for name in ("first.json", "second.json")]
+assert first["uploaded_wheels"] == 1 and first["uploaded_bytes"] > 0 and not first["reused"]
+assert second["uploaded_bytes"] == 0 and second["reused"] and first["venv"] == second["venv"]
+subprocess.run(["ssh", "loopback", join([second["venv"] + "/bin/python", "-I", "-c", "import rr_uv_http"])], check=True)
+PYUV
 bash "$(dirname "$cli")/tests/vendor_loopback.sh" "$cli" "$fixture"
 echo "Loopback SSH integration passed"

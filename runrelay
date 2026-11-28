@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 
-VERSION = "v0.1.010"
+VERSION = "v0.1.011"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -1496,7 +1496,7 @@ def display_experiment(report):
         print("  " + reason)
 
 
-def wheel_pins(text, markers):
+def wheel_pins(text, markers, allow_empty=False):
     """Read only exact, target-specific pins; never pass pip directives from a lock through."""
     from pip._vendor.packaging.requirements import Requirement
     from pip._vendor.packaging.utils import canonicalize_name
@@ -1529,7 +1529,7 @@ def wheel_pins(text, markers):
         version = str(Version(specs[0].version))
         extras = "[" + ",".join(sorted(req.extras)) + "]" if req.extras else ""
         pins[name] = (name + extras + "==" + version, version, [h.split(":")[1].lower() for h in fields[1:]])
-    if pending or not pins:
+    if pending or (not pins and not allow_empty):
         raise ValueError("Empty or incomplete wheelhouse lock")
     if any(h for _, _, h in pins.values()) and not all(h for _, _, h in pins.values()):
         raise ValueError("A hashed lock must provide SHA-256 hashes for every pin")
@@ -1557,16 +1557,19 @@ def check_wheel_bundle(meta, lock, profile):
     from pip._vendor.packaging.utils import parse_wheel_filename
     from pip._vendor.packaging.version import Version
 
-    if meta["format"] != "runrelay-wheelhouse-v1" or hashlib.sha256(lock.encode()).hexdigest() != meta["lock_sha256"]:
+    expected_format = "runrelay-wheelhouse-v2" if "uv" in meta else "runrelay-wheelhouse-v1"
+    if meta["format"] != expected_format or hashlib.sha256(lock.encode()).hexdigest() != meta["lock_sha256"]:
         raise ValueError("Invalid wheelhouse format or lock checksum")
     expected = meta["target"]
+    if "uv" in meta:
+        check_uv_target(meta["uv"], expected, profile)
     for key in ("system", "implementation", "machine", "soabi"):
         if expected[key] != profile[key]:
             raise ValueError(f"Wheelhouse target mismatch for {key}: {expected[key]} vs {profile[key]}")
     if expected["python"].split(".")[:2] != profile["python"].split(".")[:2]:
         raise ValueError("Wheelhouse Python major/minor mismatch")
     tags = set(profile["tags"])
-    pins = wheel_pins(lock, profile["markers"])
+    pins = wheel_pins(lock, profile["markers"], allow_empty="uv" in meta)
     found = set()
     hashed = []
     for row in meta["wheels"]:
@@ -1602,7 +1605,7 @@ def check_wheel_dependencies(directory, manifest, lock, profile):
     markers = profile["markers"]
     if not default_environment().keys() <= markers.keys():
         raise ValueError("Incomplete target marker environment; run deps probe again")
-    pins = wheel_pins(lock, profile["markers"])
+    pins = wheel_pins(lock, profile["markers"], allow_empty="uv" in manifest)
     dependencies = {}
     for row in manifest["wheels"]:
         path = directory / row["filename"]
@@ -1758,7 +1761,7 @@ def wheel_install_worker(root, bundle_id):
 def wheel_worker_command(target, python, mode, *args):
     functions = [wheel_profile]
     if mode == "install":
-        functions += [bundle_digest, wheel_pins, check_wheel_bundle, check_wheel_dependencies, hash_stream, wheel_record, wheel_install_worker]
+        functions += [bundle_digest, wheel_pins, check_uv_target, check_wheel_bundle, check_wheel_dependencies, hash_stream, wheel_record, wheel_install_worker]
     operation = "print(json.dumps(wheel_profile()))" if mode == "probe" else "wheel_install_worker(*sys.argv[1:])"
     return deps_worker_command(target, python, functions, operation, args)
 
@@ -1788,16 +1791,213 @@ def probe_wheels(project, target, python):
     return json.loads(probe.stdout)
 
 
-def prepare_wheels(lock_path, destination, profile, wheel_dir):
+UV_REPEATABLE = ("extra", "no_extra", "group", "only_group", "no_group", "package")
+UV_SWITCHES = ("no_dev", "only_dev", "all_extras", "no_default_groups", "all_groups", "all_packages")
+
+
+def uv_project(args):
+    """Locate the existing workspace lock. uv itself selects packages and validates the project."""
+    base = (args.source or (args.lock.parent if args.lock else Path.cwd())).resolve()
+    if not base.is_dir():
+        raise ValueError(f"Missing uv project directory: {base}")
+    locks = [folder / "uv.lock" for folder in (base, *base.parents) if (folder / "uv.lock").is_file()]
+    if not locks:
+        raise ValueError(f"No uv.lock found for {base}; run uv lock first or supply --lock REQUIREMENTS.lock")
+    lock = locks[0]
+    if len(locks) > 1:
+        # Members can retain an old standalone lock. Let uv disambiguate nested workspaces.
+        root = subprocess.check_output(["uv", "workspace", "dir", "--offline", "--project", str(base)],
+                                       cwd=base, text=True).strip()
+        lock = Path(root) / "uv.lock"
+    if args.lock and args.lock.resolve() != lock.resolve():
+        raise ValueError("--project and --lock must identify the active uv workspace lock")
+    return base, lock
+
+
+def check_uv_target(info, expected, actual):
+    from pip._vendor.packaging.markers import Marker
+    from pip._vendor.packaging.specifiers import SpecifierSet
+
+    if not SpecifierSet(info["requires_python"]).contains(actual["python"], prereleases=True):
+        raise ValueError(f"uv project requires Python {info['requires_python']}; target is {actual['python']}")
+    for expression in info["markers"]:
+        marker = Marker(expression)
+        if marker.evaluate(expected["markers"]) != marker.evaluate(actual["markers"]):
+            raise ValueError(f"uv lock target marker changed: {expression}; prepare for this target again")
+
+
+def uv_wheel_plan(export, base, profile):
+    from urllib.parse import unquote, urlsplit
+    from pip._vendor.packaging.markers import Marker
+    from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
+    from pip._vendor.packaging.version import Version
+
+    if export.get("lock-version") != "1.0":
+        raise ValueError("Unsupported pylock format from uv export")
+    markers = set(export.get("environments", []))
+    info = {"requires_python": export.get("requires-python", ""), "markers": []}
+    check_uv_target(info, profile, profile)
+    if markers and not any(Marker(m).evaluate(profile["markers"]) for m in markers):
+        raise ValueError("uv lock does not support the target environment")
+    ranks = {tag: i for i, tag in enumerate(profile["tags"])}
+    picks = {}
+    for package in export.get("packages", []):
+        marker = package.get("marker")
+        if marker:
+            markers.add(marker)
+            if not Marker(marker).evaluate(profile["markers"]):
+                continue
+        name = canonicalize_name(package["name"])
+        if name in picks:
+            raise ValueError(f"Multiple uv pins match the target for {name}")
+        artifacts = package.get("wheels", [])
+        if "archive" in package:
+            artifacts = [package["archive"]]
+        best = None
+        for artifact in artifacts:
+            if "path" in artifact:
+                source = (base / artifact["path"]).resolve().as_uri()
+            else:
+                source = artifact["url"]
+            if any(c.isspace() or ord(c) < 32 for c in source):
+                raise ValueError(f"Invalid locked wheel URL for {name}")
+            url = urlsplit(source)
+            filename = artifact.get("name") or unquote(url.path.rsplit("/", 1)[-1])
+            if not filename.endswith(".whl"):
+                continue
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.!+\-]*\.whl", filename)
+                    or url.scheme not in ("https", "http", "file") or (url.scheme == "file" and url.netloc not in ("", "localhost"))):
+                raise ValueError(f"Unsupported locked wheel location for {name}")
+            parsed, version, build, tags = parse_wheel_filename(filename)
+            if parsed != name or version != Version(package["version"]):
+                raise ValueError(f"uv lock and wheel filename disagree: {filename}")
+            rank = min((ranks[str(tag)] for tag in tags if str(tag) in ranks), default=None)
+            if rank is None:
+                continue
+            digest = artifact.get("hashes", {}).get("sha256", "")
+            if not re.fullmatch("[a-f0-9]{64}", digest):
+                raise ValueError(f"Missing locked SHA-256 for {filename}")
+            # Prefer the target's highest-ranked tag, then the highest build tag.
+            priority = (-rank, build, filename)
+            if best is None or priority > best[0]:
+                best = (priority, (filename, digest, source))
+        if best is None:
+            raise ValueError(f"No compatible locked wheel for {name} on the target. "
+                             "Git, source-only and external directory dependencies need a wheel-based lock.")
+        picks[name] = (str(Version(package["version"])), *best[1])
+    info["markers"] = sorted(markers)
+    return picks, info
+
+
+def prepare_uv_wheels(args, profile, wheels, temp):
+    from urllib.parse import urlsplit
+    from urllib.request import url2pathname
+    try:
+        import tomllib
+    except ImportError:
+        from pip._vendor import tomli as tomllib
+
+    uv = shutil.which("uv")
+    if not uv:
+        raise ValueError("Preparing uv.lock needs uv on the client PATH (uv export --format pylock.toml)")
+    project, lock = uv_project(args)
+    original = hashlib.sha256(lock.read_bytes()).hexdigest()
+    exported = temp / "pylock.toml"
+    offline = args.offline or os.environ.get("UV_OFFLINE", "").lower() in ("1", "true", "yes", "on")
+    mode = "--frozen" if args.frozen else "--locked"
+    flags = []
+    for key in UV_REPEATABLE:
+        for value in getattr(args, key) or []:
+            flags += ["--" + key.replace("_", "-"), value]
+    for key in UV_SWITCHES:
+        if getattr(args, key):
+            flags.append("--" + key.replace("_", "-"))
+    command = [uv, "export", "--project", str(project), mode, "--format", "pylock.toml", "--no-emit-workspace", "--no-header",
+               "--output-file", str(exported), *flags]
+    if offline or args.wheel_dir:
+        command += ["--offline", "--no-python-downloads"]
+    subprocess.run(command, cwd=project, stdout=subprocess.DEVNULL, check=True)
+    if hashlib.sha256(lock.read_bytes()).hexdigest() != original:
+        raise ValueError("uv.lock changed during export; prepare again")
+    with exported.open("rb") as stream:
+        picks, info = uv_wheel_plan(tomllib.load(stream), exported.parent, profile)
+    info.update(lock_sha256=original, selection=flags)
+    if args.wheel_dir and not args.wheel_dir.is_dir():
+        raise ValueError(f"Missing local wheel directory: {args.wheel_dir}")
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "runrelay/uv-wheels"
+    pins, downloads, to_cache = [], [], []
+    for name, (version, filename, digest, source) in sorted(picks.items()):
+        pins.append(f"{name}=={version} --hash=sha256:{digest}\n")
+        target = wheels / filename
+        url = urlsplit(source)
+        if args.wheel_dir:
+            path = args.wheel_dir / filename
+        elif url.scheme == "file":
+            path = Path(url2pathname(url.path))
+        else:
+            path = cache / digest
+            if path.is_file():
+                with path.open("rb") as stream:
+                    if hash_stream(stream).hexdigest() == digest:
+                        shutil.copyfile(path, target)
+                        continue
+            if offline:
+                raise ValueError(f"Offline wheel not cached: {filename}; supply --wheel-dir or prepare online once")
+            downloads.append(f"{name} @ {source} --hash=sha256:{digest}\n")
+            to_cache.append((filename, digest))
+            continue
+        if not path.is_file():
+            raise ValueError(f"Missing locked wheel: {filename} in {path.parent}")
+        shutil.copyfile(path, target)
+    if downloads:
+        # Direct, hash-pinned URLs keep private and explicit uv indexes bound to their artifacts.
+        download_requirements(downloads, wheels, profile, temp, no_index=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        for filename, digest in to_cache:
+            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+                stage = Path(out.name)
+                try:
+                    with (wheels / filename).open("rb") as stream:
+                        shutil.copyfileobj(stream, out, 1024 * 1024)
+                    out.seek(0)
+                    if hash_stream(out).hexdigest() != digest:
+                        raise ValueError(f"uv wheel SHA-256 mismatch: {filename}")
+                    os.replace(stage, cache / digest)
+                finally:
+                    if stage.exists():
+                        stage.unlink()
+    return "".join(pins).encode(), info
+
+
+def download_requirements(lines, wheels, profile, temp, wheel_dir=None, no_index=False):
+    # All dependencies are already selected for the target. Never resolve its markers on the client.
+    normalized = temp / "pins.txt"
+    normalized.write_text("".join(lines))
+    cmd = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "download",
+           "--only-binary=:all:", "--no-deps", "--dest", str(wheels),
+           "--implementation", "cp", "--python-version", profile["python"]]
+    tags = [tag.split("-") for tag in profile["tags"]]
+    for flag, index in (("--abi", 1), ("--platform", 2)):
+        for value in dict.fromkeys(tag[index] for tag in tags):
+            cmd += [flag, value]
+    env = None
+    if no_index or wheel_dir:
+        cmd.append("--no-index")
+    if wheel_dir:
+        if not wheel_dir.is_dir():
+            raise ValueError(f"Missing local wheel directory: {wheel_dir}")
+        cmd += ["--find-links", str(wheel_dir.resolve())]
+    if wheel_dir or no_index:
+        tls = ("PIP_CERT", "PIP_CLIENT_CERT", "PIP_KEYRING_PROVIDER", "PIP_PROXY", "PIP_TIMEOUT", "PIP_RETRIES")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_") or (no_index and k in tls)}
+        env["PIP_CONFIG_FILE"] = os.devnull
+    subprocess.run(cmd + ["-r", str(normalized)], stdout=sys.stderr, env=env, check=True)
+
+
+def prepare_wheels(lock_path, destination, profile, wheel_dir, uv_args=None):
     if (profile["system"] != "Linux" or profile["implementation"] != "cp" or not profile["tags"]
             or not all(re.fullmatch(r"[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_]+", tag) for tag in profile["tags"])):
         raise ValueError("Expected a target profile from deps probe")
-    lock_bytes = lock_path.read_bytes()
-    lock = lock_bytes.decode()
-    try:
-        pins = wheel_pins(lock, profile["markers"])
-    except ImportError as exc:
-        raise ValueError("deps prepare requires pip 22+ in the client Python environment") from exc
     destination = destination.expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError(f"Output already exists: {destination}; use a new directory")
@@ -1806,34 +2006,28 @@ def prepare_wheels(lock_path, destination, profile, wheel_dir):
         stage = Path(tmp) / "bundle"
         wheels = stage / "wheels"
         wheels.mkdir(parents=True)
-        lock_copy = stage / "requirements.lock"
-        lock_copy.write_bytes(lock_bytes)
-        # --no-deps avoids evaluating dependency markers against the Mac.
-        # The complete target lock is fetched here; target pip checks closure offline.
-        normalized = Path(tmp) / "pins.txt"
-        normalized.write_text("\n".join(" ".join([pin, *["--hash=sha256:" + h for h in hashes]])
-                                        for pin, _, hashes in pins.values()) + "\n")
-        cmd = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "download",
-               "--only-binary=:all:", "--no-deps", "--dest", str(wheels),
-               "--implementation", "cp", "--python-version", profile["python"]]
-        tags = [tag.split("-") for tag in profile["tags"]]
-        for flag, index in (("--abi", 1), ("--platform", 2)):
-            for value in dict.fromkeys(tag[index] for tag in tags):
-                cmd += [flag, value]
-        env = None
-        if wheel_dir:
-            if not wheel_dir.is_dir():
-                raise ValueError(f"Missing local wheel directory: {wheel_dir}")
-            cmd += ["--no-index", "--find-links", str(wheel_dir.resolve())]
-            env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")}
-            env["PIP_CONFIG_FILE"] = os.devnull
-        subprocess.run(cmd + ["-r", str(normalized)], stdout=sys.stderr, env=env, check=True)
+        uv_info = None
+        try:
+            if uv_args is not None:
+                lock_bytes, uv_info = prepare_uv_wheels(uv_args, profile, wheels, Path(tmp))
+            else:
+                lock_bytes = lock_path.read_bytes()
+                pins = wheel_pins(lock_bytes.decode(), profile["markers"])
+                lines = [" ".join([pin, *["--hash=sha256:" + h for h in hashes]]) + "\n"
+                         for pin, _, hashes in pins.values()]
+                download_requirements(lines, wheels, profile, Path(tmp), wheel_dir)
+        except ImportError as exc:
+            raise ValueError("deps prepare requires pip 22+ in the client Python environment") from exc
+        lock = lock_bytes.decode()
+        (stage / "requirements.lock").write_bytes(lock_bytes)
         records = []
         for path in sorted(wheels.iterdir()):
             with path.open("rb") as stream:
                 records.append({"filename": path.name, "size": path.stat().st_size, "sha256": hash_stream(stream).hexdigest()})
         meta = {"format": "runrelay-wheelhouse-v1", "target": profile, "lock_sha256": hashlib.sha256(lock_bytes).hexdigest(),
                 "wheels": records}
+        if uv_info is not None:
+            meta.update(format="runrelay-wheelhouse-v2", uv=uv_info)
         check_wheel_bundle(meta, lock, profile)
         check_wheel_dependencies(wheels, meta, lock, profile)
         (stage / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -2082,12 +2276,21 @@ def main():
     actions = deps.add_subparsers(dest="deps_action", required=True)
     probe = actions.add_parser("probe", help="print the remote Linux Python profile as JSON")
     prepare = actions.add_parser("prepare", help="assemble a wheelhouse, Go module vendor tree or Cargo vendor tree")
-    prepare.add_argument("--kind", choices=("python", "go", "rust"), default="python", help="bundle ecosystem (default: python)")
-    prepare.add_argument("--source", type=Path, help="Go module or Cargo workspace root (default: current directory)")
-    prepare.add_argument("--lock", type=Path, help="target-specific requirements lock")
+    prepare.add_argument("--kind", choices=("python", "uv", "go", "rust"), default="python", help="bundle ecosystem (Python auto-detects uv.lock)")
+    prepare.add_argument("--source", "--project", type=Path, help="uv project, Go module or Cargo workspace directory")
+    prepare.add_argument("--lock", type=Path, help="pinned requirements file or uv.lock")
     prepare.add_argument("--output", required=True, type=Path, help="new local bundle directory")
     prepare.add_argument("--target-info", type=Path, help="use saved probe JSON without SSH or project config")
     prepare.add_argument("--wheel-dir", type=Path, help="select wheels from a local directory without an index")
+    uv_options = prepare.add_argument_group("uv project options")
+    uv_mode = uv_options.add_mutually_exclusive_group()
+    uv_mode.add_argument("--locked", action="store_true", help="check that uv.lock is current (default)")
+    uv_mode.add_argument("--frozen", action="store_true", help="use the existing uv.lock without a freshness check")
+    uv_options.add_argument("--offline", action="store_true", help="prepare from local or previously downloaded locked wheels")
+    for key in UV_REPEATABLE:
+        uv_options.add_argument("--" + key.replace("_", "-"), action="append", help="pass to uv export (repeatable)")
+    for key in UV_SWITCHES:
+        uv_options.add_argument("--" + key.replace("_", "-"), action="store_true", help="pass to uv export")
     install = actions.add_parser("install", help="install a local dependency bundle over SSH")
     install.add_argument("directory", type=Path)
     install.add_argument("--sha256", help="require the bundle ID printed by deps prepare")
@@ -2167,19 +2370,24 @@ def main():
     if args.action == "experiment" and args.rounds < 1:
         parser.error("--rounds must be positive")
     if args.action == "deps" and args.deps_action == "prepare":
+        uv_args = None
+        selects_uv = args.locked or args.frozen or args.offline or any(
+            getattr(args, key) for key in UV_REPEATABLE + UV_SWITCHES)
         if args.kind in ("go", "rust"):
-            if args.target_info or args.python or args.wheel_dir or args.lock:
-                parser.error("Go and Rust read lock files from --source; wheelhouse options only apply to --kind python")
+            if args.target_info or args.python or args.wheel_dir or args.lock or selects_uv:
+                parser.error("Go and Rust read dependency files from --source; Python options are not applicable")
             print(prepare_vendor(args.kind, args.source or Path.cwd(), args.output))
             return
-        if not args.lock or args.source:
-            parser.error("Python preparation requires --lock and does not take --source")
-    if args.action == "deps" and args.deps_action == "prepare" and args.target_info:
-        if args.python:
-            parser.error("--python selects a live target and cannot be combined with --target-info")
-        profile = json.loads(args.target_info.read_bytes())
-        print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir))
-        return
+        if not args.lock or args.lock.name == "uv.lock":
+            uv_args = args
+        elif args.kind == "uv" or args.source or selects_uv:
+            parser.error("uv project options require uv.lock; omit --lock to discover it")
+        if args.target_info:
+            if args.python:
+                parser.error("--python selects a live target and cannot be combined with --target-info")
+            profile = json.loads(args.target_info.read_bytes())
+            print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir, uv_args))
+            return
     cfg_path = Path(args.config or "runrelay.json").resolve()
     root = cfg_path.parent
     if args.action == "add-target":
@@ -2208,7 +2416,7 @@ def main():
             if meta["format"] == "runrelay-vendor-v1":
                 result = install_vendor(project, target, args.python, args.directory, meta, args.sha256)
                 path = result["path"]
-            elif meta["format"] == "runrelay-wheelhouse-v1":
+            elif meta["format"] in ("runrelay-wheelhouse-v1", "runrelay-wheelhouse-v2"):
                 result = install_wheels(project, target, args.python, args.directory, args.sha256)
                 path = result["venv"]
             else:
@@ -2219,7 +2427,7 @@ def main():
             if args.deps_action == "probe":
                 print(json.dumps(profile, indent=2))
             else:
-                print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir))
+                print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir, uv_args))
         return
     if args.action == "requests":
         directory = state_path(project, "requests", "index").parent
