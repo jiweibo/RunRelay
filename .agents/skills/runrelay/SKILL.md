@@ -1,6 +1,6 @@
 ---
 name: runrelay
-description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse offline, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
+description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse or build Go and Rust projects with offline vendor bundles, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
 ---
 
 # RunRelay
@@ -21,6 +21,12 @@ On v0.1.009 or newer, select the intended Linux target and CPython interpreter. 
 Run `runrelay deps prepare --target-info PROFILE.json --lock REQUIREMENTS.lock --output NEW_DIRECTORY` on the client. Keep the output outside the source sync scope and save its stdout bundle digest. For a prebuilt local wheel collection, add `--wheel-dir DIRECTORY`. Missing compatible wheels must be built or obtained for the target Linux ABI.
 
 Run `runrelay deps install DIRECTORY --sha256 DIGEST --json` and read the returned absolute `venv` path. Use that path in the intended target's `venv` setting or register a separate target on the same host, carrying over necessary environment and storage settings. Verify by running the requested project task under that target. If interrupted, retry the same bundle and digest. Report the bundle ID, venv path, and the task's outcome.
+
+## Build Go or Rust with offline dependencies
+
+On v0.1.010 or newer, select a Go module root with `go.mod` or a Cargo workspace root with `Cargo.toml` and `Cargo.lock`. From the client use `runrelay deps prepare --kind go --source MODULE --output NEW_DIRECTORY` or use `--kind rust` for Cargo. Save the digest from stdout. Select the actual project target and run `runrelay deps install DIRECTORY --sha256 DIGEST --json`. A cache hit returns zero uploaded bytes. The target needs the project's compiler, linker and any native libraries.
+
+Bind the digest under the matching task's `deps` key, for example `"deps": {"rust": "DIGEST"}`. Set the task working directory to the same module or workspace and include the source, lock files and local Cargo path dependencies in the snapshot. Exclude a pre-existing Go vendor directory. Execute the requested Go command in vendor mode or Cargo command with `--frozen`, then inspect the run result and `receipt.deps`. If the snapshot and pinned bundle differ, check the include list and prepare a new bundle for the intended dependency files.
 
 ## Submit once
 

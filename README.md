@@ -6,7 +6,7 @@ RunRelay 让你在 macOS 或 Linux 上编辑代码，用一条命令把选定的
 
 每次新运行都有独立的源码目录和运行 ID。本地改动可以直接验证，无需先提交或推送到 Git。服务器通过 SSH 接收文件和命令，无需常驻 RunRelay 服务；任务依赖、模型及数据可以预先放在内网。普通 Bash 脚本即可接入；仓库也提供一个完整的 vLLM 压测与 Perfetto 分析示例。[示例说明](examples/vllm/README.md)
 
-[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [Python 离线依赖包](#python-离线依赖包) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
+[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [Python 离线依赖包](#python-离线依赖包) · [Go 和 Rust 离线构建](#go-和-rust-离线构建) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
 
 ## 安装依赖
 
@@ -162,6 +162,52 @@ runrelay --config wheel-check.json log "$rid"
 - **安装和重试。** `prepare` 输出包清单的 SHA-256。`install` 通过 SSH 发送远端缺少的 wheel，核验摘要后在独立虚拟环境中执行 `pip install --no-index --require-hashes` 和 `pip check`。成功后 stdout 仅输出远端环境绝对路径。项目有专用 `env` 或存储根目录时，可以只将原目标配置中的 `venv` 改成该路径，保留其余设置。
 - **复用和保留。** `runrelay deps install ../wheelhouse-idna --json` 可查看 `venv`、`reused`、`uploaded_wheels` 和 `uploaded_bytes`。同一远端账号和 `remote_root` 下的项目按 SHA-256 共享 wheel。重试会跳过已完整接收的 wheel。同一包和解释器可直接复用已安装环境。缓存位于 `<remote_root>/.deps/wheelhouse/`，独立于运行历史的保留时间。请把已发布的虚拟环境视为只读，依赖变更后用新的输出目录准备并安装新包。
 
+## Go 和 Rust 离线构建
+
+从 v0.1.010 起，办公网客户端可以用 Go 或 Cargo 将第三方依赖源码打成 vendor 包。服务器通过 SSH 接收一次，之后多个任务可以复用。编译发生在目标 Linux 上，因此两端可以使用不同的 CPU 架构。
+
+**准备工具。** Go 模块需要客户端 Go 1.18+，Rust 项目需要支持 `cargo vendor` 的 Cargo。服务器需提供 Python 3.8+ 标准库以接收依赖包，以及与项目匹配的 Go 或 Rust 工具链、链接器和系统开发库。macOS 可用 `brew install go` 或 `brew install rust`。Ubuntu 可用 `golang-go` 或 `cargo rustc build-essential`，请按项目的 `go.mod`、Rust edition 或 `rust-toolchain.toml` 核对工具链版本。
+
+**在客户端准备和上传。** 在含有 `runrelay.json` 的项目下执行相应命令。将 `--source` 指向 Go 模块根目录或含 `Cargo.lock` 的 Rust 工作区根目录。只准备依赖时，可以在任意目录运行，无需 SSH。输出请选择新目录，放在源码同步范围外。
+
+```sh
+# Go 项目
+go_id=$(runrelay deps prepare --kind go --source . --output ../go-bundle)
+runrelay deps install ../go-bundle --sha256 "$go_id" --json
+
+# Rust 项目
+rust_id=$(runrelay deps prepare --kind rust --source . --output ../rust-bundle)
+runrelay deps install ../rust-bundle --sha256 "$rust_id" --json
+```
+
+**绑定到任务。** 从安装结果复制实际的 `bundle_id` 到对应任务的 `deps`。下面是两个可分别使用的任务条目。项目位于子目录时，给任务设置 `cwd`，指向上述模块或工作区。源码、清单、锁文件及 Rust 本地 path 依赖仍需包含在 `include` 中。
+
+```json
+{
+  "tasks": {
+    "go-test": {
+      "deps": {"go": "<go_id>"},
+      "command": ["go", "test", "-mod=vendor", "./..."]
+    },
+    "rust-build": {
+      "deps": {"rust": "<rust_id>"},
+      "command": ["cargo", "build", "--frozen"]
+    }
+  }
+}
+```
+
+用 `runrelay run go-test` 或 `runrelay run rust-build` 提交任务。`runrelay inspect RUN_ID --json` 的 `receipt.deps` 会记录使用的包 ID。
+
+| | Go | Rust |
+| --- | --- | --- |
+| 打包依据 | 对单个 `go.mod` 执行 `go mod vendor`，绑定 `go.mod` 及存在的 `go.sum`。有 `go.work` 的项目按模块准备。本地 `replace` 依赖内容变更后需要重新打包。 | 按 `Cargo.lock` 执行 `cargo vendor --locked`，保存 Cargo 生成的 source replacement 配置，支持 registry 和 Git 依赖。 |
+| 远端执行 | 核对清单后将 `vendor/` 放入任务的模块目录，启用 `-mod=vendor`、`GOPROXY=off`、`GOWORK=off` 和 `GOTOOLCHAIN=local`。源码上传范围应排除已有的 `vendor/`。 | 核对根 `Cargo.toml` 和 `Cargo.lock`，为本次运行创建专用 `CARGO_HOME` 并启用离线模式。`--frozen` 会在构建需要更改锁文件时失败。Rust 工作区成员和 path 依赖随项目源码同步。 |
+
+如果项目自己的 `.cargo/config.toml` 指向办公网镜像，可以在任务的 shell 命令中使用 `cargo --config "$CARGO_HOME/config.toml" build --frozen`，让本次运行的源替换配置优先。
+
+同一账号和 `remote_root` 下，重复安装相同 ID 会返回 `reused: true` 和 `uploaded_bytes: 0`。锁文件变化后，重新准备、安装并更新任务的 ID。新 ID 上传完整压缩包，中断时可重新执行安装。远端仅在 SHA-256 校验和解包成功后发布到 `<remote_root>/.deps/vendor/`。构建使用独立副本，支持 reflink 的文件系统可共享底层数据块。缓存独立于运行历史的保留时间。
+
 ## 复用远端已有仓库
 
 **当前版本可以在服务器已有仓库中运行测试；全新提交仍需 rsync。** 默认流程会向本次运行的 `src/` 上传清单文件，可用上次运行的快照复用相同文件。`remote_root` 控制运行数据的存放位置，任务的 `cwd` 只接受快照内的相对路径。
@@ -289,6 +335,6 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 python3 tools/package.py --output-dir ../dist
 ```
 
-版本格式为 `v0.1.xxx`，打包命令生成对应的 `runrelay-v0.1.xxx.zip`。Linux 上安装 OpenSSH 服务端、rsync、Python pip、venv 和 libseccomp2 后，还可执行 `bash tests/loopback.sh`。临时回环 SSH 服务会验证真实传输、诊断、提交恢复和多轮实验，并在禁止 Python 进程联网时验证 wheelhouse 安装和缓存复用。macOS CI 检查项目初始化、文件清单，以及按指定 Linux 架构选择 wheel。[测试工作流](.github/workflows/test.yml)
+版本格式为 `v0.1.xxx`，打包命令生成对应的 `runrelay-v0.1.xxx.zip`。Linux 上安装 OpenSSH 服务端、rsync、Python pip、venv、libseccomp2、Go、Cargo、rustc 和 C 链接器后，还可执行 `bash tests/loopback.sh`。临时回环 SSH 服务会验证真实传输、诊断、提交恢复和多轮实验，并在禁止构建进程联网时验证 wheelhouse 安装、Go 和 Rust 离线编译及缓存复用。macOS CI 检查项目初始化、文件清单、Linux wheel 选择，以及 Go 和 Rust vendor 包准备。[测试工作流](.github/workflows/test.yml)
 
 **许可证状态**　当前仓库尚未声明开源许可证。

@@ -110,7 +110,7 @@ class WheelhouseTests(unittest.TestCase):
     def test_target_compatibility_and_lock_binding(self):
         bundle_id = self.prepare()
         meta = json.loads((self.dest / "manifest.json").read_bytes())
-        self.assertEqual(bundle_id, rr["wheel_digest"](meta))
+        self.assertEqual(bundle_id, rr["bundle_digest"](meta))
         check = rr["check_wheel_bundle"]
         for key, value in (("machine", "different"), ("soabi", "other"), ("python", "2.7.9"), ("tags", ["cp39-none-foo"])):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "mismatch|compatible"):

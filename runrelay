@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 
-VERSION = "v0.1.009"
+VERSION = "v0.1.010"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -158,6 +158,33 @@ def env_exports(env, venv):
     return lines
 
 
+def task_vendor_setup(deps):
+    if not isinstance(deps, dict) or deps.keys() - {"go", "rust"}:
+        raise ValueError("Task deps expects a mapping from go or rust to an installed bundle ID")
+    lines = []
+    for kind, digest in sorted(deps.items()):
+        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError(f"Task deps.{kind} expects the SHA-256 bundle ID from deps prepare")
+        lines.extend([f'rr_bundle="$rr_run_dir/../../.deps/vendor/{kind}/{digest}"',
+                      '[[ -f "$rr_bundle/inputs.sha256" ]] || { echo "Install vendor bundle first: $rr_bundle" >&2; exit 125; }',
+                      'sha256sum --check --quiet "$rr_bundle/inputs.sha256" || '
+                      '{ echo "Dependency inputs differ or are missing from the snapshot. Check include and prepare the bundle again." >&2; exit 125; }'])
+        if kind == "go":
+            lines.extend(['[[ ! -e "$rr_bundle/no-go-sum" || ! -e go.sum ]] || '
+                          '{ echo "go.sum changed. Prepare the bundle again." >&2; exit 125; }',
+                          '[[ ! -e vendor && ! -L vendor ]] || '
+                          '{ echo "Exclude the existing vendor directory from the source upload." >&2; exit 125; }',
+                          'cp -R --reflink=auto -- "$rr_bundle/vendor" ./vendor || exit 125',
+                          'export GOWORK=off GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local GOVCS="*:off"',
+                          'export GOFLAGS="${GOFLAGS:+$GOFLAGS }-mod=vendor"'])
+        else:
+            lines.extend(['rr_private="$rr_run_dir/rust-deps"',
+                          'mkdir -- "$rr_private" || exit 125',
+                          'cp -R --reflink=auto -- "$rr_bundle/vendor" "$rr_bundle/.cargo" "$rr_private/" || exit 125',
+                          'export CARGO_HOME="$rr_private/.cargo" CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0'])
+    return lines
+
+
 def task_command(tasks, name, files, exports, env_keys=()):
     if not isinstance(tasks, dict) or name not in tasks:
         raise ValueError(f"Unknown task: {name}")
@@ -166,7 +193,7 @@ def task_command(tasks, name, files, exports, env_keys=()):
         spec = {"command": spec}
     if not isinstance(spec, dict):
         raise ValueError(f"Task {name}: expected a shell command or task object")
-    unknown = spec.keys() - {"command", "cwd", "env"}
+    unknown = spec.keys() - {"command", "cwd", "env", "deps"}
     if unknown:
         raise ValueError(f"Task {name}: unknown fields: {', '.join(sorted(unknown))}")
     command = spec.get("command")
@@ -185,16 +212,25 @@ def task_command(tasks, name, files, exports, env_keys=()):
     if directory.is_absolute() or ".." in directory.parts:
         raise ValueError(f"Task {name}: cwd must be relative to the project snapshot")
     lines = [*exports, *env_exports(spec.get("env", {}), None)]
+    setup = task_vendor_setup(spec.get("deps", {}))
+    if setup:
+        lines.append('rr_run_dir=$(cd -- .. && pwd -P) || exit 125')
     if env_keys:
-        # Capture only the requested variables, after both levels of overrides.
+        # Existing tasks capture from src/ before cd. Attached bundles additionally set task environment.
         args = " ".join('"${' + key + '+x}" "${' + key + '-}"' for key in env_keys)
-        lines.append("builtin printf '%s\\0' " + args + " >../environment.tmp && "
-                     "command -p mv -- ../environment.tmp ../environment.bin || exit 125")
+        dest = '"$rr_run_dir"' if setup else ".."
+        capture = (f"builtin printf '%s\\0' {args} >{dest}/environment.tmp && "
+                   f"command -p mv -- {dest}/environment.tmp {dest}/environment.bin || exit 125")
+        if not setup:
+            lines.append(capture)
     if directory != Path("."):
         prefix = os.fsencode(directory.as_posix() + "/")
         if not any(entry.startswith(prefix) for entry in files.split(b"\0")):
             raise ValueError(f"Task {name}: no uploaded files in cwd {cwd!r}; check include")
         lines.append("cd -- " + shlex.quote("./" + directory.as_posix()) + " || exit 125")
+    lines.extend(setup)
+    if setup and env_keys:
+        lines.append(capture)
     return "\n".join([*lines, command])
 
 
@@ -1029,8 +1065,11 @@ def run_receipt(settings, root, spec, target_name, host, venv):
                           stdout=subprocess.PIPE, check=False, text=True)
     if isinstance(spec, str):
         spec = {"command": spec}
-    return {**settings, "git_commit": head.stdout.strip() or None, "command": spec["command"],
-            "cwd": str(PurePosixPath(spec.get("cwd", "."))), "target": target_name, "host": host, "venv": venv}
+    receipt = {**settings, "git_commit": head.stdout.strip() or None, "command": spec["command"],
+               "cwd": str(PurePosixPath(spec.get("cwd", "."))), "target": target_name, "host": host, "venv": venv}
+    if spec.get("deps"):
+        receipt["deps"] = spec["deps"]
+    return receipt
 
 
 # Transfer the fixed receipt files and metrics up to one MiB.
@@ -1201,6 +1240,9 @@ def compare_runs(base, candidate):
                 changes[key] = {"baseline": a[key], "candidate": b[key]}
                 if key != "git_commit":
                     reasons.append(f"{key} differs")
+        if a.get("deps", {}) != b.get("deps", {}):
+            changes["deps"] = {"baseline": a.get("deps", {}), "candidate": b.get("deps", {})}
+            reasons.append("Dependency bundles differ")
         if a["environment"] is None or b["environment"] is None:
             reasons.append("Environment capture is unavailable")
     for key in ("task", "conditions"):
@@ -1250,6 +1292,8 @@ def display_inspection(run):
     else:
         for key in ("git_commit", "target", "venv", "cwd", "command", "environment", "snapshot_sha256"):
             print(f"{key}: {json.dumps(receipt[key])}")
+        if receipt.get("deps"):
+            print("Dependency bundles:", json.dumps(receipt["deps"], sort_keys=True))
         print(f"Files ({len(receipt['files'])}):")
         for path, info in sorted(receipt["files"].items()):
             print(f"  {info['sha256']}  {info['mode']}  {info['type']}  {json.dumps(path)}")
@@ -1505,7 +1549,7 @@ def wheel_profile():
             "libc": list(platform.libc_ver()), "markers": default_environment(), "tags": [str(tag) for tag in sys_tags()]}
 
 
-def wheel_digest(data):
+def bundle_digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1614,7 +1658,7 @@ def wheel_install_worker(root, bundle_id):
 
     os.umask(0o077)
     manifest, lock = json.loads(sys.stdin.buffer.readline())
-    if wheel_digest(manifest) != bundle_id:
+    if bundle_digest(manifest) != bundle_id:
         raise ValueError("Wheelhouse manifest checksum mismatch")
     profile = wheel_profile()
     hashed = check_wheel_bundle(manifest, lock, profile)
@@ -1623,7 +1667,7 @@ def wheel_install_worker(root, bundle_id):
     pool = cache / "objects"
     bundle = cache / "bundles" / bundle_id
     base = os.path.realpath(sys._base_executable)
-    interpreter_id = wheel_digest([base, profile])
+    interpreter_id = bundle_digest([base, profile])
     slot = bundle / "envs" / interpreter_id
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     for directory in (cache.parent, cache, pool, bundle.parent, bundle, bundle / "wheels", slot.parent, slot):
@@ -1712,19 +1756,24 @@ def wheel_install_worker(root, bundle_id):
 
 
 def wheel_worker_command(target, python, mode, *args):
-    # Ship only the wheelhouse functions. Both endpoints validate the same lock
-    # grammar and manifest, while the normal remote runner stays Python-free.
-    import inspect as source
     functions = [wheel_profile]
     if mode == "install":
-        functions += [wheel_digest, wheel_pins, check_wheel_bundle, check_wheel_dependencies, hash_stream, wheel_record, wheel_install_worker]
-    script = "import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile\nfrom pathlib import Path\n"
-    script += "\n".join(source.getsource(fn) for fn in functions)
+        functions += [bundle_digest, wheel_pins, check_wheel_bundle, check_wheel_dependencies, hash_stream, wheel_record, wheel_install_worker]
     operation = "print(json.dumps(wheel_profile()))" if mode == "probe" else "wheel_install_worker(*sys.argv[1:])"
+    return deps_worker_command(target, python, functions, operation, args)
+
+
+def deps_worker_command(target, python, functions, operation, args):
+    import inspect as source
+
+    script = "import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile\nfrom pathlib import Path\n"
+    script += "\n".join(source.getsource(fn) for fn in functions)
+    hint = ("Wheelhouse requires Linux CPython with pip 22+ and venv" if wheel_profile in functions
+            else "Vendor installation requires Linux Python 3.8+")
     script += ("\ntry:\n    " + operation + "\nexcept ImportError as e:\n"
-               "    sys.exit('Wheelhouse requires Linux CPython with pip 22+ and venv: ' + str(e))\n"
-               "except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as e:\n"
-               "    sys.exit('wheelhouse: ' + str(e))\n")
+               f"    sys.exit('{hint}: ' + str(e))\n"
+               "except (ValueError, OSError, EOFError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as e:\n"
+               "    sys.exit('deps: ' + str(e))\n")
     venv = target.get("venv")
     exports = env_exports(target.get("env", {}), venv)
     interpreter = python or (str(PurePosixPath(venv) / "bin/python") if venv else "python3")
@@ -1791,50 +1840,234 @@ def prepare_wheels(lock_path, destination, profile, wheel_dir):
         if destination.exists() or destination.is_symlink():
             raise ValueError(f"Output already exists: {destination}; use a new directory")
         stage.rename(destination)
-    return wheel_digest(meta)
+    return bundle_digest(meta)
 
 
 def install_wheels(project, target, python, directory, expected=None):
     meta = json.loads((directory / "manifest.json").read_bytes())
     lock = (directory / "requirements.lock").read_bytes().decode()
-    bundle_id = wheel_digest(meta)
+    bundle_id = bundle_digest(meta)
     if expected is not None and expected.lower() != bundle_id:
         raise ValueError("Wheelhouse manifest does not match --sha256")
     command = wheel_worker_command(target, python, "install", str(project.root), bundle_id)
-    files = {row["filename"]: row for row in meta["wheels"]}
-    with subprocess.Popen(ssh_argv(project.host, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+    files = {row["filename"]: row["size"] for row in meta["wheels"] if row["filename"].endswith(".whl")}
+    return transfer_bundle(project.host, command, [meta, lock], bundle_id, directory / "wheels", files, "venv")
+
+
+def transfer_bundle(host, command, header, bundle_id, directory, files, result_path):
+    with subprocess.Popen(ssh_argv(host, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
         try:
-            client.stdin.write((json.dumps([meta, lock]) + "\n").encode())
+            client.stdin.write((json.dumps(header) + "\n").encode())
             client.stdin.flush()
             while True:
                 line = client.stdout.readline()
                 if not line:
-                    raise ValueError("Wheelhouse installation failed; see the remote diagnostic above")
+                    raise ValueError("Dependency installation failed; see the remote diagnostic above")
                 event = json.loads(line)
                 if "send" not in event:
                     client.stdin.close()
-                    if (event.get("bundle_id") != bundle_id or not os.path.isabs(event.get("venv", "")) or
+                    if (event.get("bundle_id") != bundle_id or not os.path.isabs(event.get(result_path, "")) or
                             client.wait() != 0):
-                        raise ValueError("Invalid or incomplete wheelhouse install result")
+                        raise ValueError("Invalid or incomplete dependency install result")
                     return event
                 name = event["send"]
-                if name not in files or Path(name).name != name or not name.endswith(".whl"):
-                    raise ValueError("Unexpected wheel upload request")
-                path = directory / "wheels" / name
-                if path.is_symlink() or not path.is_file() or path.stat().st_size != files[name]["size"]:
-                    raise ValueError(f"Missing or changed wheel: {name}")
+                if name not in files or Path(name).name != name:
+                    raise ValueError("Unexpected dependency upload request")
+                path = directory / name
+                if path.is_symlink() or not path.is_file() or path.stat().st_size != files[name]:
+                    raise ValueError(f"Missing or changed file: {name}")
                 with path.open("rb") as stream:
-                    remaining = files[name]["size"]
+                    remaining = files[name]
                     while remaining:
                         block = stream.read(min(remaining, 1024 * 1024))
                         if not block:
-                            raise ValueError(f"Wheel truncated during upload: {name}")
+                            raise ValueError(f"File truncated during upload: {name}")
                         client.stdin.write(block)
                         remaining -= len(block)
                 client.stdin.flush()
         finally:
             if client.poll() is None:
                 client.kill()
+
+
+def vendor_inputs(kind, source):
+    names = ["Cargo.toml", "Cargo.lock"] if kind == "rust" else ["go.mod"]
+    if kind == "go" and (source / "go.sum").exists():
+        names.append("go.sum")
+    inputs = {}
+    for name in names:
+        with (source / name).open("rb") as stream:
+            inputs[name] = hash_stream(stream).hexdigest()
+    return inputs
+
+
+def pack_vendor(vendor, archive):
+    import gzip
+    import tarfile
+
+    with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=3) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w|") as tar:
+            for path in sorted(vendor.rglob("*")):
+                if path.is_symlink():
+                    # Materialize internal file links without publishing links into the cache.
+                    if vendor not in path.resolve().parents or not path.is_file():
+                        raise ValueError(f"Unsupported vendor link: {path.relative_to(vendor)}")
+                info = tarfile.TarInfo(path.relative_to(vendor).as_posix())
+                if path.is_dir():
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    tar.addfile(info)
+                    continue
+                if not path.is_file():
+                    raise ValueError(f"Unsupported vendor file: {path}")
+                st = path.stat()
+                info.size = st.st_size
+                info.mode = 0o755 if st.st_mode & 0o111 else 0o644
+                with path.open("rb") as stream:
+                    tar.addfile(info, stream)
+
+
+def prepare_vendor(kind, source, destination):
+    source = source.resolve()
+    destination = destination.expanduser().absolute()
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"Output already exists: {destination}")
+    inputs = vendor_inputs(kind, source)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".runrelay-prepare-", dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        vendor = stage / "vendor"
+        vendor.mkdir()
+        config = ""
+        if kind == "go":
+            # Keep the original module root for source and relative replace paths.
+            # Give Go private copies of its mod/sum so prepare cannot edit the lock.
+            for name in inputs:
+                shutil.copyfile(source / name, stage / name)
+            subprocess.run(["go", "mod", "vendor", "-modfile", str(stage / "go.mod"), "-o", str(vendor)],
+                           cwd=source, env=dict(os.environ, GOWORK="off", GOTOOLCHAIN="local"),
+                           stdout=sys.stderr, check=True)
+            if vendor_inputs(kind, stage) != inputs:
+                raise ValueError("Go dependency files need updating; update go.mod/go.sum and prepare again")
+        else:
+            process = subprocess.run(["cargo", "vendor", "--locked", "--respect-source-config", "--versioned-dirs", str(vendor)],
+                                     cwd=source, stdout=subprocess.PIPE, text=True, check=True)
+            # Preserve Cargo's source replacement, including git URLs, refs and registries.
+            # A relative directory in the run's private .cargo/config.toml references its sibling vendor/.
+            config, count = re.subn(r'(?m)^directory\s*=.*$', 'directory = "vendor"', process.stdout)
+            if config.strip() and count != 1:
+                raise ValueError("Unexpected source configuration from cargo vendor")
+        if vendor_inputs(kind, source) != inputs:
+            raise ValueError("Dependency files changed during preparation; prepare again")
+        bundle = stage / "bundle"
+        bundle.mkdir()
+        archive = bundle / "vendor.tar.gz"
+        pack_vendor(vendor, archive)
+        with archive.open("rb") as stream:
+            digest = hash_stream(stream).hexdigest()
+        meta = {"format": "runrelay-vendor-v1", "kind": kind, "inputs": inputs, "cargo_config": config,
+                "size": archive.stat().st_size, "sha256": digest}
+        (bundle / "manifest.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+        bundle.rename(destination)
+    return bundle_digest(meta)
+
+
+def validate_vendor(meta):
+    kind = meta["kind"]
+    inputs = meta["inputs"]
+    valid_names = ({"go.mod"}, {"go.mod", "go.sum"}) if kind == "go" else ({"Cargo.toml", "Cargo.lock"},)
+    if (meta["format"] != "runrelay-vendor-v1" or kind not in ("go", "rust") or not isinstance(inputs, dict)
+            or set(inputs) not in valid_names or not all(re.fullmatch("[a-f0-9]{64}", x) for x in inputs.values())
+            or type(meta["size"]) is not int or meta["size"] <= 0 or not re.fullmatch("[a-f0-9]{64}", meta["sha256"])
+            or not isinstance(meta["cargo_config"], str) or (kind == "go" and meta["cargo_config"])):
+        raise ValueError("Invalid vendor bundle manifest")
+
+
+def unpack_vendor(archive, vendor):
+    import tarfile
+
+    with tarfile.open(archive, mode="r|gz") as tar:
+        for member in tar:
+            parts = member.name.split("/")
+            if any(part in ("", ".", "..") for part in parts) or not (member.isdir() or member.isfile()):
+                raise ValueError(f"Invalid vendor archive entry: {member.name!r}")
+            path = vendor.joinpath(*parts)
+            if member.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as out, tar.extractfile(member) as data:
+                shutil.copyfileobj(data, out, 1024 * 1024)
+            path.chmod(0o755 if member.mode & 0o111 else 0o644)
+
+
+def vendor_install_worker(root, bundle_id):
+    os.umask(0o077)
+    meta = json.loads(sys.stdin.buffer.readline())
+    validate_vendor(meta)
+    if bundle_digest(meta) != bundle_id:
+        raise ValueError("Vendor manifest checksum mismatch")
+    root = Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    cache = root
+    for name in (".deps", "vendor", meta["kind"]):
+        cache = cache / name
+        if cache.is_symlink():
+            raise ValueError(f"Refusing linked cache directory: {cache}")
+        cache.mkdir(exist_ok=True)
+    installed = cache / bundle_id
+    fd = os.open(cache / (bundle_id + ".lock"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        if installed.is_symlink():
+            raise ValueError(f"Refusing linked vendor bundle: {installed}")
+        reused = installed.is_dir()
+        if reused:
+            if json.loads((installed / "manifest.json").read_bytes()) != meta:
+                raise ValueError("Invalid installed vendor bundle")
+        else:
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                stage = Path(tmp)
+                archive = stage / "vendor.tar.gz"
+                print(json.dumps({"send": archive.name}), flush=True)
+                digest = hashlib.sha256()
+                remaining = meta["size"]
+                with archive.open("wb") as out:
+                    while remaining:
+                        chunk = sys.stdin.buffer.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise ValueError("Interrupted vendor upload")
+                        out.write(chunk)
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+                if digest.hexdigest() != meta["sha256"]:
+                    raise ValueError("Vendor archive SHA-256 mismatch")
+                bundle = stage / "bundle"
+                vendor = bundle / "vendor"
+                vendor.mkdir(parents=True)
+                unpack_vendor(archive, vendor)
+                (bundle / "manifest.json").write_text(json.dumps(meta))
+                checks = "".join(f"{sha}  {name}\n" for name, sha in sorted(meta["inputs"].items()))
+                (bundle / "inputs.sha256").write_text(checks)
+                if meta["kind"] == "rust":
+                    (bundle / ".cargo").mkdir()
+                    (bundle / ".cargo/config.toml").write_text(meta["cargo_config"])
+                elif "go.sum" not in meta["inputs"]:
+                    (bundle / "no-go-sum").touch()
+                bundle.rename(installed)
+        print(json.dumps({"path": str(installed), "kind": meta["kind"], "bundle_id": bundle_id,
+                          "reused": reused, "uploaded_bytes": 0 if reused else meta["size"]}), flush=True)
+
+
+def install_vendor(project, target, python, directory, meta, expected):
+    validate_vendor(meta)
+    bundle_id = bundle_digest(meta)
+    if expected is not None and expected.lower() != bundle_id:
+        raise ValueError("Vendor manifest does not match --sha256")
+    functions = [bundle_digest, validate_vendor, unpack_vendor, vendor_install_worker]
+    command = deps_worker_command(target, python, functions, "vendor_install_worker(*sys.argv[1:])",
+                                  (str(project.root), bundle_id))
+    return transfer_bundle(project.host, command, meta, bundle_id, directory, {"vendor.tar.gz": meta["size"]}, "path")
 
 
 def main():
@@ -1844,15 +2077,17 @@ def main():
     parser.add_argument("--remote-root", dest="root_override", help="override remote storage root for this invocation")
     parser.add_argument("--target", help="override the project target for this invocation")
     subs = parser.add_subparsers(dest="action", required=True)
-    deps = subs.add_parser("deps", help="prepare and install an offline Python wheelhouse")
+    deps = subs.add_parser("deps", help="prepare and install offline Python, Go and Rust dependency bundles")
     actions = deps.add_subparsers(dest="deps_action", required=True)
     probe = actions.add_parser("probe", help="print the remote Linux Python profile as JSON")
-    prepare = actions.add_parser("prepare", help="assemble a target-specific bundle from a fully pinned lock")
-    prepare.add_argument("--lock", required=True, type=Path, help="target-specific requirements lock")
-    prepare.add_argument("--output", required=True, type=Path, help="new local wheelhouse directory")
+    prepare = actions.add_parser("prepare", help="assemble a wheelhouse, Go module vendor tree or Cargo vendor tree")
+    prepare.add_argument("--kind", choices=("python", "go", "rust"), default="python", help="bundle ecosystem (default: python)")
+    prepare.add_argument("--source", type=Path, help="Go module or Cargo workspace root (default: current directory)")
+    prepare.add_argument("--lock", type=Path, help="target-specific requirements lock")
+    prepare.add_argument("--output", required=True, type=Path, help="new local bundle directory")
     prepare.add_argument("--target-info", type=Path, help="use saved probe JSON without SSH or project config")
     prepare.add_argument("--wheel-dir", type=Path, help="select wheels from a local directory without an index")
-    install = actions.add_parser("install", help="install a local wheelhouse into a managed remote venv")
+    install = actions.add_parser("install", help="install a local dependency bundle over SSH")
     install.add_argument("directory", type=Path)
     install.add_argument("--sha256", help="require the bundle ID printed by deps prepare")
     install.add_argument("--json", action="store_true", help="include bundle digest, cache and transfer statistics")
@@ -1930,6 +2165,14 @@ def main():
         parser.error("--timeout must be a positive number of seconds")
     if args.action == "experiment" and args.rounds < 1:
         parser.error("--rounds must be positive")
+    if args.action == "deps" and args.deps_action == "prepare":
+        if args.kind in ("go", "rust"):
+            if args.target_info or args.python or args.wheel_dir or args.lock:
+                parser.error("Go and Rust read lock files from --source; wheelhouse options only apply to --kind python")
+            print(prepare_vendor(args.kind, args.source or Path.cwd(), args.output))
+            return
+        if not args.lock or args.source:
+            parser.error("Python preparation requires --lock and does not take --source")
     if args.action == "deps" and args.deps_action == "prepare" and args.target_info:
         if args.python:
             parser.error("--python selects a live target and cannot be combined with --target-info")
@@ -1960,8 +2203,16 @@ def main():
     )
     if args.action == "deps":
         if args.deps_action == "install":
-            result = install_wheels(project, target, args.python, args.directory, args.sha256)
-            print(json.dumps(result, indent=2) if args.json else result["venv"])
+            meta = json.loads((args.directory / "manifest.json").read_bytes())
+            if meta["format"] == "runrelay-vendor-v1":
+                result = install_vendor(project, target, args.python, args.directory, meta, args.sha256)
+                path = result["path"]
+            elif meta["format"] == "runrelay-wheelhouse-v1":
+                result = install_wheels(project, target, args.python, args.directory, args.sha256)
+                path = result["venv"]
+            else:
+                raise ValueError(f"Unknown dependency bundle format: {meta['format']}")
+            print(json.dumps(result, indent=2) if args.json else path)
         else:
             profile = probe_wheels(project, target, args.python)
             if args.deps_action == "probe":

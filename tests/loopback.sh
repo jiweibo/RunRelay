@@ -4,9 +4,11 @@
 set -euo pipefail
 cli=$(cd "$(dirname "$0")/.." && pwd)/runrelay
 sshd_bin=${SSHD_BIN:-/usr/sbin/sshd}
-for program in git ssh ssh-keygen rsync python3 "$sshd_bin"; do
+for program in go cargo rustc git ssh ssh-keygen rsync python3 "$sshd_bin"; do
     command -v "$program" >/dev/null || { echo "Missing dependency: $program" >&2; exit 1; }
 done
+# Select actual toolchain binaries before the server switches to a temporary HOME.
+export PATH="$(go env GOROOT)/bin:$(rustc --print sysroot)/bin:$PATH"
 fixture=$(mktemp -d)
 sshd_pid=
 cleanup() {
@@ -479,4 +481,5 @@ cfg.write_text(json.dumps(data))
 PY
 wheel_rid=$("$cli" --target wheel-lab run wheel-test --timeout 30)
 "$cli" --target wheel-lab log "$wheel_rid" | grep -Fx 'wheelhouse OK'
+bash "$(dirname "$cli")/tests/vendor_loopback.sh" "$cli" "$fixture"
 echo "Loopback SSH integration passed"

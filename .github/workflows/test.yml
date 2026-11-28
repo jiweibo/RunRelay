@@ -8,11 +8,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare SSH and offline wheelhouse test dependencies
+      - name: Prepare SSH and offline build test dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y openssh-server rsync python3-pip python3-venv libseccomp2
           sudo install -d -m 755 /run/sshd
+          go version
+          cargo --version
+          rustc --version
       - name: Check CLI regressions
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
       - name: Run loopback SSH and rsync integration
@@ -38,3 +41,8 @@ jobs:
           test "$("$cli" files)" = scripts/smoke.sh
       - name: Prepare Linux wheels from macOS
         run: python3 -m unittest discover -s tests -p 'test_wheelhouse.py' -v
+      - name: Prepare Go and Rust bundles from macOS
+        run: |
+          go version
+          cargo --version
+          python3 -m unittest discover -s tests -p 'test_vendor.py' -v
