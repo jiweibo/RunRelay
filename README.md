@@ -6,7 +6,7 @@ RunRelay 让你在 macOS 或 Linux 上编辑代码，用一条命令把选定的
 
 每次新运行都有独立的源码目录和运行 ID。本地改动可以直接验证，无需先提交或推送到 Git。服务器通过 SSH 接收文件和命令，无需常驻 RunRelay 服务；任务依赖、模型及数据可以预先放在内网。普通 Bash 脚本即可接入；仓库也提供一个完整的 vLLM 压测与 Perfetto 分析示例。[示例说明](examples/vllm/README.md)
 
-[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
+[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [Python 离线依赖包](#python-离线依赖包) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
 
 ## 安装依赖
 
@@ -136,6 +136,32 @@ runrelay --target staging doctor
 runrelay --target staging run unit
 ```
 
+## Python 离线依赖包
+
+从 v0.1.009 起，可以在办公网的 macOS 或 Linux 客户端为生产网的 Linux CPython 准备 wheelhouse。客户端需要在运行 RunRelay 的 Python 中安装 pip 22+。服务器需要 CPython 3.8+、pip 22+，以及能创建带 pip 的虚拟环境的 `venv` 和 `ensurepip`。Ubuntu 默认 Python 的对应软件包为 `python3-pip` 和 `python3-venv`，可以通过内网软件源预装。可用 `python3 -m pip --version` 检查两端选用的解释器。
+
+下面沿用快速开始中的项目和 `build-box` 主机，安装 `idna` 并用一个任务检查远端版本。将 wheelhouse 放在源码同步范围之外。接入实际项目时，把示例锁文件换成项目针对目标 Linux 的依赖锁。
+
+```sh
+printf 'idna==3.10\n' > wheelhouse-example.lock
+runrelay deps probe > linux-python.json
+bundle_id=$(runrelay deps prepare --target-info linux-python.json \
+  --lock wheelhouse-example.lock --output ../wheelhouse-idna)
+env_path=$(runrelay deps install ../wheelhouse-idna --sha256 "$bundle_id")
+
+# 注册同一台主机上的新目标，使任务的 python 和命令行入口使用该环境
+runrelay add-target lab-offline --host build-box --venv "$env_path"
+runrelay --config wheel-check.json init --target lab-offline --name check \
+  --include wheelhouse-example.lock --command 'python -m pip show idna'
+rid=$(runrelay --config wheel-check.json run check)
+runrelay --config wheel-check.json log "$rid"
+```
+
+- **选择目标。** `deps probe` 记录远端架构、Python 版本、SOABI、libc 和兼容 wheel 标签。已有目标默认使用其 `venv/bin/python`，其余目标使用 `python3`。需要其他解释器时，在 `probe` 和 `install` 上指定同一个 `--python /绝对路径/bin/python`。保存的 JSON 可以带到另一台办公网机器上执行 `prepare`。省略 `--target-info` 时会实时探测项目目标。
+- **准备依赖。** 锁文件使用 pip requirements 格式，每项固定为 `包名==版本`，包含适用于目标的全部间接依赖。支持 extras、环境标记和每项一个或多个 SHA-256。使用哈希时，所有生效的条目都要提供哈希。准备阶段会按目标解释环境标记，并检查 wheel 元数据与依赖是否齐全。支持配置在客户端的 pip 软件源，也支持加 `--wheel-dir /本地/wheels` 完全从已有 wheel 目录选包。只有源码分发的包需先在兼容的 Linux 构建环境编译成 wheel。CUDA 驱动和动态库等系统依赖仍由服务器环境提供。
+- **安装和重试。** `prepare` 输出包清单的 SHA-256。`install` 通过 SSH 发送远端缺少的 wheel，核验摘要后在独立虚拟环境中执行 `pip install --no-index --require-hashes` 和 `pip check`。成功后 stdout 仅输出远端环境绝对路径。项目有专用 `env` 或存储根目录时，可以只将原目标配置中的 `venv` 改成该路径，保留其余设置。
+- **复用和保留。** `runrelay deps install ../wheelhouse-idna --json` 可查看 `venv`、`reused`、`uploaded_wheels` 和 `uploaded_bytes`。同一远端账号和 `remote_root` 下的项目按 SHA-256 共享 wheel。重试会跳过已完整接收的 wheel。同一包和解释器可直接复用已安装环境。缓存位于 `<remote_root>/.deps/wheelhouse/`，独立于运行历史的保留时间。请把已发布的虚拟环境视为只读，依赖变更后用新的输出目录准备并安装新包。
+
 ## 复用远端已有仓库
 
 **当前版本可以在服务器已有仓库中运行测试；全新提交仍需 rsync。** 默认流程会向本次运行的 `src/` 上传清单文件，可用上次运行的快照复用相同文件。`remote_root` 控制运行数据的存放位置，任务的 `cwd` 只接受快照内的相对路径。
@@ -263,6 +289,6 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 python3 tools/package.py --output-dir ../dist
 ```
 
-版本格式为 `v0.1.xxx`，打包命令生成对应的 `runrelay-v0.1.xxx.zip`。Linux 上安装 OpenSSH 服务端及 rsync 后，还可执行 `bash tests/loopback.sh`，通过临时回环 SSH 服务验证真实传输、诊断、提交恢复和多轮实验。CI 同时检查 macOS 客户端的项目初始化与文件清单。[测试工作流](.github/workflows/test.yml)
+版本格式为 `v0.1.xxx`，打包命令生成对应的 `runrelay-v0.1.xxx.zip`。Linux 上安装 OpenSSH 服务端、rsync、Python pip、venv 和 libseccomp2 后，还可执行 `bash tests/loopback.sh`。临时回环 SSH 服务会验证真实传输、诊断、提交恢复和多轮实验，并在禁止 Python 进程联网时验证 wheelhouse 安装和缓存复用。macOS CI 检查项目初始化、文件清单，以及按指定 Linux 架构选择 wheel。[测试工作流](.github/workflows/test.yml)
 
 **许可证状态**　当前仓库尚未声明开源许可证。

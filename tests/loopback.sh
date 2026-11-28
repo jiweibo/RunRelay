@@ -405,4 +405,78 @@ got=$("$cli" artifacts get "$artid" "traces/rank 0.bin" --sha256 "$digest" --out
 test "$(cat "$fixture/remote/capture-offset")" = "$offset"
 test ! -e "$partial"
 cmp -- "$got" "$base/$artid/artifacts/traces/rank 0.bin"
+# Production-side Python subprocesses inherit a seccomp filter which denies sockets.
+# SSH itself stays outside the filter; all wheels come from the office-side fixture.
+mkdir "$fixture/wheel-demo"
+python3 "$(dirname "$cli")/tests/test_wheelhouse.py" --fixture "$fixture/wheel-demo"
+cat >"$fixture/offline-python" <<'PY'
+#!/usr/bin/env python3
+import ctypes as c
+import errno, os, socket, sys
+lib = c.CDLL("libseccomp.so.2")
+lib.seccomp_init.argtypes = [c.c_uint32]
+lib.seccomp_init.restype = c.c_void_p
+lib.seccomp_rule_add.argtypes = [c.c_void_p, c.c_uint32, c.c_int, c.c_uint]
+lib.seccomp_load.argtypes = [c.c_void_p]
+lib.seccomp_syscall_resolve_name.argtypes = [c.c_char_p]
+ctx = lib.seccomp_init(0x7fff0000)  # SCMP_ACT_ALLOW
+for name in (b"socket", b"connect"):
+    syscall = lib.seccomp_syscall_resolve_name(name)
+    if syscall < 0 or lib.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, syscall, 0):
+        sys.exit("Could not install test network filter")
+if lib.seccomp_load(ctx):
+    sys.exit("Could not activate test network filter")
+try:
+    socket.socket()
+except OSError as exc:
+    assert exc.errno == errno.EPERM
+else:
+    sys.exit("Expected socket creation to fail")
+os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+PY
+chmod 700 "$fixture/offline-python"
+"$cli" deps probe --python "$fixture/offline-python" >"$fixture/wheel-demo/linux.json"
+(
+    cd "$fixture/wheel-demo"
+    # Saved probe works without a project or an SSH connection.
+    "$cli" deps prepare --target-info linux.json --lock requirements.lock --wheel-dir available --output bundle >id
+)
+wheel_opts=(deps install "$fixture/wheel-demo/bundle" --sha256 "$(cat "$fixture/wheel-demo/id")"
+            --python "$fixture/offline-python" --json)
+"$cli" "${wheel_opts[@]}" >"$fixture/first-install.json"
+"$cli" "${wheel_opts[@]}" >"$fixture/second-install.json"
+wenv=$(python3 - "$fixture" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+first, second = [json.loads((root / (name + "-install.json")).read_bytes()) for name in ("first", "second")]
+assert first["bundle_id"] == second["bundle_id"] == (root / "wheel-demo/id").read_text().strip()
+assert not first["reused"] and first["uploaded_wheels"] == 2 and first["uploaded_bytes"] > 0
+assert second["reused"] and second["uploaded_wheels"] == 0 and second["uploaded_bytes"] == 0
+assert first["venv"] == second["venv"]
+print(second["venv"])
+PY
+)
+# A different bundle uses the already verified common wheel; it gets its own venv.
+echo 'rr-core==1.0' >"$fixture/wheel-demo/core.lock"
+"$cli" deps prepare --python "$fixture/offline-python" --lock "$fixture/wheel-demo/core.lock" \
+    --wheel-dir "$fixture/wheel-demo/available" --output "$fixture/wheel-demo/core" >/dev/null
+"$cli" deps install "$fixture/wheel-demo/core" --python "$fixture/offline-python" --json >"$fixture/core-install.json"
+python3 - "$fixture/core-install.json" "$wenv" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert not r["reused"] and r["uploaded_bytes"] == 0 and r["venv"] != sys.argv[2]
+PY
+# Ordinary RunRelay task uses the managed environment, including a generated entry point.
+"$cli" add-target wheel-lab --host loopback --venv "$wenv"
+python3 - <<'PY'
+import json
+from pathlib import Path
+cfg = Path("runrelay.json")
+data = json.loads(cfg.read_bytes())
+data["tasks"]["wheel-test"] = "python -c 'import rr_app, rr_core' && rr-wheel-smoke"
+cfg.write_text(json.dumps(data))
+PY
+wheel_rid=$("$cli" --target wheel-lab run wheel-test --timeout 30)
+"$cli" --target wheel-lab log "$wheel_rid" | grep -Fx 'wheelhouse OK'
 echo "Loopback SSH integration passed"

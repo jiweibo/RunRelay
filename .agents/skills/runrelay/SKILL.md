@@ -1,6 +1,6 @@
 ---
 name: runrelay
-description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
+description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse offline, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
 ---
 
 # RunRelay
@@ -13,6 +13,14 @@ Use the client's shell in the Git project the user wants to test. RunRelay uploa
 2. Read the project's `runrelay.json` (or the configuration the user selected). Match the request to an actual key in `tasks`. Inspect its command, working directory, target and include paths. If the request already contains a run ID, go directly to **Resume or diagnose**.
 3. If setup is part of the request and the project has no configuration, use its existing entry point. For example, given target `lab` and project script `scripts/check.sh`, use `runrelay init --target lab --name check --script scripts/check.sh --include src/`. Choose includes for the actual project. A new target needs the intended SSH alias, e.g. `runrelay add-target lab --host build-box`. Obtain the target from project or user context.
 4. Before upload, run `runrelay files` and check that it includes the edited code, scripts and test inputs intended for that target. Use `runrelay doctor` for first use, configuration changes or transport problems. Keep any global options before the subcommand, e.g. `runrelay --config service/runrelay.json --target lab doctor`. Reuse the same config, target and remote root for every command concerning that run.
+
+## Install Python dependencies offline
+
+On v0.1.009 or newer, select the intended Linux target and CPython interpreter. Capture `runrelay deps probe` as a JSON file. For a non-default interpreter, pass the same `--python /absolute/path/to/python` to probe and install. Use the project's fully pinned requirements lock including transitive dependencies for that target. If the project has only an unconstrained requirements file, obtain or generate an appropriate lock in the project's compatible build environment first.
+
+Run `runrelay deps prepare --target-info PROFILE.json --lock REQUIREMENTS.lock --output NEW_DIRECTORY` on the client. Keep the output outside the source sync scope and save its stdout bundle digest. For a prebuilt local wheel collection, add `--wheel-dir DIRECTORY`. Missing compatible wheels must be built or obtained for the target Linux ABI.
+
+Run `runrelay deps install DIRECTORY --sha256 DIGEST --json` and read the returned absolute `venv` path. Use that path in the intended target's `venv` setting or register a separate target on the same host, carrying over necessary environment and storage settings. Verify by running the requested project task under that target. If interrupted, retry the same bundle and digest. Report the bundle ID, venv path, and the task's outcome.
 
 ## Submit once
 

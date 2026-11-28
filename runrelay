@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 
-VERSION = "v0.1.008"
+VERSION = "v0.1.009"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -1452,6 +1452,391 @@ def display_experiment(report):
         print("  " + reason)
 
 
+def wheel_pins(text, markers):
+    """Read only exact, target-specific pins; never pass pip directives from a lock through."""
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.utils import canonicalize_name
+    from pip._vendor.packaging.version import Version
+
+    pins = {}
+    pending = ""
+    for raw in text.splitlines():
+        line = raw.partition("#")[0].strip()
+        if line.endswith("\\"):
+            pending += line[:-1].strip() + " "
+            continue
+        logical_line = (pending + line).strip()
+        pending = ""
+        if not logical_line:
+            continue
+        # Split out only hash options; packaging parses the entire requirement,
+        # including quoted marker expressions. No raw line is passed to pip.
+        fields = re.split(r"\s+(?=--hash=)", logical_line)
+        req = Requirement(fields[0])
+        specs = list(req.specifier)
+        if (req.url or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version
+                or any(not re.fullmatch(r"--hash=sha256:[0-9a-fA-F]{64}", h) for h in fields[1:])):
+            raise ValueError(f"Expected name==version and optional SHA-256 hashes: {fields[0]!r}")
+        if req.marker and not req.marker.evaluate({**markers, "extra": ""}):
+            continue
+        name = canonicalize_name(req.name)
+        if name in pins:
+            raise ValueError(f"Duplicate pinned distribution: {name}")
+        version = str(Version(specs[0].version))
+        extras = "[" + ",".join(sorted(req.extras)) + "]" if req.extras else ""
+        pins[name] = (name + extras + "==" + version, version, [h.split(":")[1].lower() for h in fields[1:]])
+    if pending or not pins:
+        raise ValueError("Empty or incomplete wheelhouse lock")
+    if any(h for _, _, h in pins.values()) and not all(h for _, _, h in pins.values()):
+        raise ValueError("A hashed lock must provide SHA-256 hashes for every pin")
+    return pins
+
+
+def wheel_profile():
+    import platform
+    import sysconfig
+    from pip._vendor.packaging.tags import sys_tags
+    from pip._vendor.packaging.markers import default_environment
+
+    if sys.platform != "linux" or sys.implementation.name != "cpython":
+        raise ValueError("Wheelhouse v1 requires a Linux CPython target")
+    return {"system": "Linux", "machine": platform.machine(), "implementation": "cp",
+            "python": platform.python_version(), "soabi": sysconfig.get_config_var("SOABI"),
+            "libc": list(platform.libc_ver()), "markers": default_environment(), "tags": [str(tag) for tag in sys_tags()]}
+
+
+def wheel_digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_wheel_bundle(meta, lock, profile):
+    from pip._vendor.packaging.utils import parse_wheel_filename
+    from pip._vendor.packaging.version import Version
+
+    if meta["format"] != "runrelay-wheelhouse-v1" or hashlib.sha256(lock.encode()).hexdigest() != meta["lock_sha256"]:
+        raise ValueError("Invalid wheelhouse format or lock checksum")
+    expected = meta["target"]
+    for key in ("system", "implementation", "machine", "soabi"):
+        if expected[key] != profile[key]:
+            raise ValueError(f"Wheelhouse target mismatch for {key}: {expected[key]} vs {profile[key]}")
+    if expected["python"].split(".")[:2] != profile["python"].split(".")[:2]:
+        raise ValueError("Wheelhouse Python major/minor mismatch")
+    tags = set(profile["tags"])
+    pins = wheel_pins(lock, profile["markers"])
+    found = set()
+    hashed = []
+    for row in meta["wheels"]:
+        filename, digest, size = row["filename"], row["sha256"], row["size"]
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.!+\-]*\.whl", filename)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest) or type(size) is not int or size <= 0):
+            raise ValueError("Invalid wheel manifest entry")
+        name, version, _, supported = parse_wheel_filename(filename)
+        if name not in pins or name in found:
+            raise ValueError(f"Unexpected or duplicate wheel: {filename}")
+        pin, locked, hashes = pins[name]
+        if version != Version(locked) or (hashes and digest not in hashes):
+            raise ValueError(f"Wheel does not match its lock: {filename}")
+        if not tags.intersection(map(str, supported)):
+            raise ValueError(f"No compatible target tag for {filename}")
+        found.add(name)
+        hashed.append(f"{pin} --hash=sha256:{digest}")
+    if found != pins.keys():
+        raise ValueError("Wheelhouse is missing locked distributions: " + ", ".join(sorted(pins.keys() - found)))
+    return "\n".join(sorted(hashed)) + "\n"
+
+
+def check_wheel_dependencies(directory, manifest, lock, profile):
+    # Resolve markers and extras against the target, including when preparing on macOS.
+    from email.parser import BytesParser
+    from pip._vendor.packaging.markers import default_environment
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.specifiers import SpecifierSet
+    from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
+    from pip._vendor.packaging.version import Version
+    from zipfile import ZipFile, BadZipFile
+
+    markers = profile["markers"]
+    if not default_environment().keys() <= markers.keys():
+        raise ValueError("Incomplete target marker environment; run deps probe again")
+    pins = wheel_pins(lock, profile["markers"])
+    dependencies = {}
+    for row in manifest["wheels"]:
+        path = directory / row["filename"]
+        try:
+            with ZipFile(path) as archive:
+                infos = [i for i in archive.infolist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", i.filename)]
+                if len(infos) != 1:
+                    raise ValueError(f"Invalid wheel METADATA: {path.name}")
+                metadata = BytesParser().parsebytes(archive.read(infos[0]))
+        except BadZipFile as exc:
+            raise ValueError(f"Invalid wheel archive: {path.name}") from exc
+        name, version, _, _ = parse_wheel_filename(path.name)
+        if canonicalize_name(metadata["Name"] or "") != name or Version(metadata["Version"] or "") != version:
+            raise ValueError(f"Wheel filename and METADATA disagree: {path.name}")
+        if not SpecifierSet(metadata.get("Requires-Python", "")).contains(profile["python"], prereleases=True):
+            raise ValueError(f"Requires-Python mismatch: {path.name}")
+        requirements = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
+        if any(req.url for req in requirements):
+            # --no-index alone allows URLs in wheel dependency metadata.
+            raise ValueError(f"Direct URL dependency prevents offline installation: {path.name}")
+        dependencies[name] = requirements
+
+    pending = [(name, extra) for name, (pin, _, _) in pins.items() for extra in ({""} | Requirement(pin).extras)]
+    checked = set()
+    while pending:
+        name, extra = pending.pop()
+        if (name, extra) in checked:
+            continue
+        checked.add((name, extra))
+        for req in dependencies[name]:
+            if req.marker and not req.marker.evaluate({**markers, "extra": extra}):
+                continue
+            dep = canonicalize_name(req.name)
+            if dep not in pins or not req.specifier.contains(pins[dep][1], prereleases=True):
+                raise ValueError(f"Target lock does not satisfy {name} dependency {req}")
+            pending.extend((dep, requested) for requested in req.extras)
+
+
+def wheel_record(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        stage = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.replace(stage, path)
+        finally:
+            if stage.exists():
+                stage.unlink()
+
+
+def wheel_install_worker(root, bundle_id):
+    import venv
+
+    os.umask(0o077)
+    manifest, lock = json.loads(sys.stdin.buffer.readline())
+    if wheel_digest(manifest) != bundle_id:
+        raise ValueError("Wheelhouse manifest checksum mismatch")
+    profile = wheel_profile()
+    hashed = check_wheel_bundle(manifest, lock, profile)
+    root = Path(root).resolve()
+    cache = root / ".deps" / "wheelhouse"
+    pool = cache / "objects"
+    bundle = cache / "bundles" / bundle_id
+    base = os.path.realpath(sys._base_executable)
+    interpreter_id = wheel_digest([base, profile])
+    slot = bundle / "envs" / interpreter_id
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory in (cache.parent, cache, pool, bundle.parent, bundle, bundle / "wheels", slot.parent, slot):
+        if directory.is_symlink():
+            raise ValueError(f"Refusing linked wheelhouse cache directory: {directory}")
+        directory.mkdir(mode=0o700, exist_ok=True)
+    guard_fd = os.open(bundle / "lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(guard_fd, "w") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        ready = slot / "ready"
+        result = {"bundle_id": bundle_id, "uploaded_bytes": 0, "uploaded_wheels": 0}
+        if ready.is_symlink():
+            raise ValueError(f"Refusing linked wheelhouse record: {ready}")
+        if ready.is_file():
+            build = ready.read_text().strip()
+            if (not re.fullmatch(r"venv-[a-zA-Z0-9_\-]+", build) or (slot / build).is_symlink()
+                    or not (slot / build / "bin/python").is_file()):
+                raise ValueError(f"Invalid installed wheelhouse record: {ready}")
+            result.update(venv=str(slot / build), reused=True)
+            print(json.dumps(result), flush=True)
+            return
+        for row in manifest["wheels"]:
+            name, size, digest = row["filename"], row["size"], row["sha256"]
+            blob = pool / digest
+            valid = False
+            if not blob.is_symlink() and blob.is_file() and blob.stat().st_size == size:
+                with blob.open("rb") as stream:
+                    valid = hash_stream(stream).hexdigest() == digest
+            if not valid:
+                print(json.dumps({"send": name}), flush=True)
+                with tempfile.NamedTemporaryFile(dir=pool, delete=False) as tmp:
+                    stage = Path(tmp.name)
+                    try:
+                        h = hashlib.sha256()
+                        remaining = size
+                        while remaining:
+                            chunk = sys.stdin.buffer.read(min(remaining, 1024 * 1024))
+                            if not chunk:
+                                raise ValueError(f"Interrupted wheel upload: {name}")
+                            remaining -= len(chunk)
+                            tmp.write(chunk)
+                            h.update(chunk)
+                        tmp.flush()
+                        if h.hexdigest() != digest:
+                            raise ValueError(f"Wheel SHA-256 mismatch: {name}")
+                        os.replace(stage, blob)
+                    finally:
+                        if stage.exists():
+                            stage.unlink()
+                result["uploaded_bytes"] += size
+                result["uploaded_wheels"] += 1
+            dest = bundle / "wheels" / name
+            # A previous interrupted install may already have linked this wheel.
+            if dest.is_symlink() or (dest.exists() and not dest.samefile(blob)):
+                dest.unlink()
+            if not dest.exists():
+                os.link(blob, dest)
+        check_wheel_dependencies(bundle / "wheels", manifest, lock, profile)
+        wheel_record(bundle / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode())
+        wheel_record(bundle / "requirements.lock", lock.encode())
+        install_lock = bundle / "install.lock"
+        wheel_record(install_lock, hashed.encode())
+        # venv entry points contain absolute shebangs. Create at the permanent
+        # path and publish a pointer after success, never rename a populated venv.
+        build = Path(tempfile.mkdtemp(prefix="venv-", dir=slot))
+        try:
+            try:
+                venv.EnvBuilder(with_pip=True).create(build)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise ValueError("Could not create the target venv; check ensurepip and the Python venv package") from exc
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
+            env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PYTHONNOUSERSITE="1")
+            pip = [str(build / "bin/python"), "-I", "-m", "pip", "--disable-pip-version-check",
+                   "--no-input", "--no-cache-dir"]
+            subprocess.run(pip + ["install", "--no-index", "--only-binary=:all:", "--require-hashes",
+                                  "--ignore-installed", "--find-links", str(bundle / "wheels"), "-r", str(install_lock)],
+                           stdout=sys.stderr, env=env, check=True)
+            subprocess.run(pip + ["check"], stdout=sys.stderr, env=env, check=True)
+            wheel_record(ready, (build.name + "\n").encode())
+        except BaseException:
+            if not ready.exists():
+                shutil.rmtree(build)
+            raise
+        result.update(venv=str(build), reused=False)
+        print(json.dumps(result), flush=True)
+
+
+def wheel_worker_command(target, python, mode, *args):
+    # Ship only the wheelhouse functions. Both endpoints validate the same lock
+    # grammar and manifest, while the normal remote runner stays Python-free.
+    import inspect as source
+    functions = [wheel_profile]
+    if mode == "install":
+        functions += [wheel_digest, wheel_pins, check_wheel_bundle, check_wheel_dependencies, hash_stream, wheel_record, wheel_install_worker]
+    script = "import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+    script += "\n".join(source.getsource(fn) for fn in functions)
+    operation = "print(json.dumps(wheel_profile()))" if mode == "probe" else "wheel_install_worker(*sys.argv[1:])"
+    script += ("\ntry:\n    " + operation + "\nexcept ImportError as e:\n"
+               "    sys.exit('Wheelhouse requires Linux CPython with pip 22+ and venv: ' + str(e))\n"
+               "except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as e:\n"
+               "    sys.exit('wheelhouse: ' + str(e))\n")
+    venv = target.get("venv")
+    exports = env_exports(target.get("env", {}), venv)
+    interpreter = python or (str(PurePosixPath(venv) / "bin/python") if venv else "python3")
+    return bash_command("\n".join([*exports, "exec " + shlex.join([interpreter, "-I", "-c", script, *args])]))
+
+
+def probe_wheels(project, target, python):
+    command = wheel_worker_command(target, python, "probe")
+    probe = subprocess.run(ssh_argv(project.host, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    if probe.returncode:
+        raise ValueError(f"Could not probe Python on {project.host} (SSH exit {probe.returncode}); see diagnostic above")
+    return json.loads(probe.stdout)
+
+
+def prepare_wheels(lock_path, destination, profile, wheel_dir):
+    if (profile["system"] != "Linux" or profile["implementation"] != "cp" or not profile["tags"]
+            or not all(re.fullmatch(r"[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_]+", tag) for tag in profile["tags"])):
+        raise ValueError("Expected a target profile from deps probe")
+    lock_bytes = lock_path.read_bytes()
+    lock = lock_bytes.decode()
+    try:
+        pins = wheel_pins(lock, profile["markers"])
+    except ImportError as exc:
+        raise ValueError("deps prepare requires pip 22+ in the client Python environment") from exc
+    destination = destination.expanduser().absolute()
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"Output already exists: {destination}; use a new directory")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp) / "bundle"
+        wheels = stage / "wheels"
+        wheels.mkdir(parents=True)
+        lock_copy = stage / "requirements.lock"
+        lock_copy.write_bytes(lock_bytes)
+        # --no-deps avoids evaluating dependency markers against the Mac.
+        # The complete target lock is fetched here; target pip checks closure offline.
+        normalized = Path(tmp) / "pins.txt"
+        normalized.write_text("\n".join(" ".join([pin, *["--hash=sha256:" + h for h in hashes]])
+                                        for pin, _, hashes in pins.values()) + "\n")
+        cmd = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "download",
+               "--only-binary=:all:", "--no-deps", "--dest", str(wheels),
+               "--implementation", "cp", "--python-version", profile["python"]]
+        tags = [tag.split("-") for tag in profile["tags"]]
+        for flag, index in (("--abi", 1), ("--platform", 2)):
+            for value in dict.fromkeys(tag[index] for tag in tags):
+                cmd += [flag, value]
+        env = None
+        if wheel_dir:
+            if not wheel_dir.is_dir():
+                raise ValueError(f"Missing local wheel directory: {wheel_dir}")
+            cmd += ["--no-index", "--find-links", str(wheel_dir.resolve())]
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")}
+            env["PIP_CONFIG_FILE"] = os.devnull
+        subprocess.run(cmd + ["-r", str(normalized)], stdout=sys.stderr, env=env, check=True)
+        records = []
+        for path in sorted(wheels.iterdir()):
+            with path.open("rb") as stream:
+                records.append({"filename": path.name, "size": path.stat().st_size, "sha256": hash_stream(stream).hexdigest()})
+        meta = {"format": "runrelay-wheelhouse-v1", "target": profile, "lock_sha256": hashlib.sha256(lock_bytes).hexdigest(),
+                "wheels": records}
+        check_wheel_bundle(meta, lock, profile)
+        check_wheel_dependencies(wheels, meta, lock, profile)
+        (stage / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n")
+        if destination.exists() or destination.is_symlink():
+            raise ValueError(f"Output already exists: {destination}; use a new directory")
+        stage.rename(destination)
+    return wheel_digest(meta)
+
+
+def install_wheels(project, target, python, directory, expected=None):
+    meta = json.loads((directory / "manifest.json").read_bytes())
+    lock = (directory / "requirements.lock").read_bytes().decode()
+    bundle_id = wheel_digest(meta)
+    if expected is not None and expected.lower() != bundle_id:
+        raise ValueError("Wheelhouse manifest does not match --sha256")
+    command = wheel_worker_command(target, python, "install", str(project.root), bundle_id)
+    files = {row["filename"]: row for row in meta["wheels"]}
+    with subprocess.Popen(ssh_argv(project.host, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+        try:
+            client.stdin.write((json.dumps([meta, lock]) + "\n").encode())
+            client.stdin.flush()
+            while True:
+                line = client.stdout.readline()
+                if not line:
+                    raise ValueError("Wheelhouse installation failed; see the remote diagnostic above")
+                event = json.loads(line)
+                if "send" not in event:
+                    client.stdin.close()
+                    if (event.get("bundle_id") != bundle_id or not os.path.isabs(event.get("venv", "")) or
+                            client.wait() != 0):
+                        raise ValueError("Invalid or incomplete wheelhouse install result")
+                    return event
+                name = event["send"]
+                if name not in files or Path(name).name != name or not name.endswith(".whl"):
+                    raise ValueError("Unexpected wheel upload request")
+                path = directory / "wheels" / name
+                if path.is_symlink() or not path.is_file() or path.stat().st_size != files[name]["size"]:
+                    raise ValueError(f"Missing or changed wheel: {name}")
+                with path.open("rb") as stream:
+                    remaining = files[name]["size"]
+                    while remaining:
+                        block = stream.read(min(remaining, 1024 * 1024))
+                        if not block:
+                            raise ValueError(f"Wheel truncated during upload: {name}")
+                        client.stdin.write(block)
+                        remaining -= len(block)
+                client.stdin.flush()
+        finally:
+            if client.poll() is None:
+                client.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
@@ -1459,6 +1844,20 @@ def main():
     parser.add_argument("--remote-root", dest="root_override", help="override remote storage root for this invocation")
     parser.add_argument("--target", help="override the project target for this invocation")
     subs = parser.add_subparsers(dest="action", required=True)
+    deps = subs.add_parser("deps", help="prepare and install an offline Python wheelhouse")
+    actions = deps.add_subparsers(dest="deps_action", required=True)
+    probe = actions.add_parser("probe", help="print the remote Linux Python profile as JSON")
+    prepare = actions.add_parser("prepare", help="assemble a target-specific bundle from a fully pinned lock")
+    prepare.add_argument("--lock", required=True, type=Path, help="target-specific requirements lock")
+    prepare.add_argument("--output", required=True, type=Path, help="new local wheelhouse directory")
+    prepare.add_argument("--target-info", type=Path, help="use saved probe JSON without SSH or project config")
+    prepare.add_argument("--wheel-dir", type=Path, help="select wheels from a local directory without an index")
+    install = actions.add_parser("install", help="install a local wheelhouse into a managed remote venv")
+    install.add_argument("directory", type=Path)
+    install.add_argument("--sha256", help="require the bundle ID printed by deps prepare")
+    install.add_argument("--json", action="store_true", help="include bundle digest, cache and transfer statistics")
+    for action in (probe, prepare, install):
+        action.add_argument("--python", help="remote Python executable (default: target venv Python or python3)")
     register = subs.add_parser("add-target", help="save a reusable Linux environment on this Mac")
     register.add_argument("name")
     register.add_argument("--host", required=True)
@@ -1531,6 +1930,12 @@ def main():
         parser.error("--timeout must be a positive number of seconds")
     if args.action == "experiment" and args.rounds < 1:
         parser.error("--rounds must be positive")
+    if args.action == "deps" and args.deps_action == "prepare" and args.target_info:
+        if args.python:
+            parser.error("--python selects a live target and cannot be combined with --target-info")
+        profile = json.loads(args.target_info.read_bytes())
+        print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir))
+        return
     cfg_path = Path(args.config or "runrelay.json").resolve()
     root = cfg_path.parent
     if args.action == "add-target":
@@ -1553,6 +1958,17 @@ def main():
     project = RemoteProject(
         safe_name(target["host"]), safe_name(cfg["project"]), remote_root(root_setting), retention_seconds(retention)
     )
+    if args.action == "deps":
+        if args.deps_action == "install":
+            result = install_wheels(project, target, args.python, args.directory, args.sha256)
+            print(json.dumps(result, indent=2) if args.json else result["venv"])
+        else:
+            profile = probe_wheels(project, target, args.python)
+            if args.deps_action == "probe":
+                print(json.dumps(profile, indent=2))
+            else:
+                print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir))
+        return
     if args.action == "requests":
         directory = state_path(project, "requests", "index").parent
         records = []
