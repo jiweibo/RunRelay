@@ -60,6 +60,7 @@ class ExperimentTests(unittest.TestCase):
                      completed(task="profile"), completed(metrics_error="invalid file"),
                      completed(receipt={**base["receipt"], "metric_rules": different_rule}),
                      completed(receipt={**base["receipt"], "deps": {"go": "a" * 64}}),
+                     completed(receipt={**base["receipt"], "resources": ["gpu0"]}),
                      completed(receipt={**base["receipt"], "environment": {"DATASET": "different"}})):
             with self.subTest(candidate=cand):
                 report = compare(base, cand)

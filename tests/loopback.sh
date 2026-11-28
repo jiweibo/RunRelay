@@ -498,4 +498,5 @@ assert second["uploaded_bytes"] == 0 and second["reused"] and first["venv"] == s
 subprocess.run(["ssh", "loopback", join([second["venv"] + "/bin/python", "-I", "-c", "import rr_uv_http"])], check=True)
 PYUV
 bash "$(dirname "$cli")/tests/vendor_loopback.sh" "$cli" "$fixture"
+bash "$(dirname "$cli")/tests/resource_loopback.sh" "$cli" "$fixture"
 echo "Loopback SSH integration passed"

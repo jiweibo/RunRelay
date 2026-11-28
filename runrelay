@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 
-VERSION = "v0.1.011"
+VERSION = "v0.1.012"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -79,6 +79,15 @@ def remote_root(value):
     return path
 
 
+def shared_resource_dir(value):
+    if value is None:
+        return None
+    path = remote_root(value)
+    if not path.is_absolute() or path == PurePosixPath("/"):
+        raise ValueError("resource_dir must be an absolute path to a dedicated shared directory")
+    return str(path)
+
+
 def retention_seconds(value):
     if type(value) is int:
         seconds = value
@@ -109,6 +118,7 @@ class RemoteProject:
     name: str
     root: PurePosixPath
     retention: int
+    resource_dir: str = None
 
     @property
     def directory(self):
@@ -185,6 +195,20 @@ def task_vendor_setup(deps):
     return lines
 
 
+def task_resources(spec):
+    names = spec.get("resources", [])
+    if not isinstance(names, list) or not all(
+            isinstance(n, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}", n) for n in names):
+        raise ValueError("resources must be a list of names using letters, digits, colon, dot, underscore or hyphen")
+    names = sorted(n.lower() for n in names)
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate resource name (resource names are case-insensitive)")
+    wait = spec.get("resource_wait", 0)
+    if type(wait) is not int or not 0 <= wait <= 2147483647 or (not names and "resource_wait" in spec):
+        raise ValueError("resource_wait requires named resources and a nonnegative 32-bit integer in seconds")
+    return {"resources": names, "resource_wait": wait} if names else {}
+
+
 def task_command(tasks, name, files, exports, env_keys=()):
     if not isinstance(tasks, dict) or name not in tasks:
         raise ValueError(f"Unknown task: {name}")
@@ -193,9 +217,10 @@ def task_command(tasks, name, files, exports, env_keys=()):
         spec = {"command": spec}
     if not isinstance(spec, dict):
         raise ValueError(f"Task {name}: expected a shell command or task object")
-    unknown = spec.keys() - {"command", "cwd", "env", "deps"}
+    unknown = spec.keys() - {"command", "cwd", "env", "deps", "resources", "resource_wait"}
     if unknown:
         raise ValueError(f"Task {name}: unknown fields: {', '.join(sorted(unknown))}")
+    task_resources(spec)
     command = spec.get("command")
     if isinstance(command, list):
         if (not command or not all(isinstance(arg, str) and "\0" not in arg for arg in command)
@@ -259,6 +284,10 @@ def init_project(args, path):
         raise ValueError(f"Script is outside the Git manifest: {rel}")
     tasks = {name: {"command": command, "cwd": args.cwd,
                     "env": dict(item.split("=", 1) for item in args.env)}}
+    if args.resource:
+        tasks[name]["resources"] = args.resource
+    if args.resource_wait is not None:
+        tasks[name]["resource_wait"] = args.resource_wait
     task_command(tasks, name, files, [])
     write_config(path, {"project": project, "target": target,
                         "include": includes, "tasks": tasks, **storage_options(args)})
@@ -299,7 +328,7 @@ runner_state() {
             if [[ ${fields[19]} != "$ticks" || ${fields[0]} == [ZXx] ]]; then
                 state=interrupted
             else
-                state=running
+                if [[ -f waiting-resources ]]; then state=waiting_resources; else state=running; fi
             fi
         elif [[ ! -d /proc/$pid ]]; then
             state=interrupted
@@ -316,7 +345,7 @@ def inside_run(run, command):
 
 
 def validate_state(state):
-    if state in ("running", "interrupted", "unknown") or (
+    if state in ("running", "waiting_resources", "interrupted", "unknown") or (
             re.fullmatch(r"[0-9]{1,3}", state) and int(state) <= 255):
         return state
     raise ValueError(f"Invalid remote task state: {state!r}")
@@ -360,7 +389,7 @@ printf 'END\n'
 
 def unpack_diagnostics(stream, dest):
     record = stream.readline(32)
-    match = re.fullmatch(rb"STATE ([0-9a-z]+)\n", record)
+    match = re.fullmatch(rb"STATE ([0-9a-z_]+)\n", record)
     if not match:
         raise ValueError("Missing remote state in diagnostics response")
     state = validate_state(match[1].decode("ascii"))
@@ -737,6 +766,152 @@ def history(project, as_json):
         print("No runs in the history window.")
 
 
+# All claim changes and observations use the guard (fd 7). A whole resource set
+# is represented by one flock on a unique inode (fd 8). No heartbeat or PID
+# cleanup is needed, and two requests cannot each reserve half a set.
+RESOURCE_REGISTRY = r'''
+rr_open_registry() {
+    local boot base previous_mask mode rc=0
+    IFS= read -r boot < /proc/sys/kernel/random/boot_id && [[ $boot =~ ^[a-f0-9-]{36}$ ]] || return 125
+    base=${rr_shared_dir:-$HOME/.runrelay/.resources}
+    if [[ -n ${rr_shared_dir:-} ]]; then
+        [[ -d $base && -w $base && -x $base ]] && mode=$(stat -c %a -- "$base") &&
+            (( (8#$mode & 0002) == 0 )) || {
+            echo "Shared resource_dir must exist, be writable to the team and not world-writable: $base" >&2
+            return 125
+        }
+    fi
+    rr_registry=$base/$boot
+    [[ ! -L $base && ! -L $rr_registry && ! -L $rr_registry/guard ]] || {
+        echo "Refusing linked resource registry" >&2; return 125
+    }
+    previous_mask=$(umask)
+    if [[ -n ${rr_shared_dir:-} ]]; then umask 007; else umask 077; fi
+    mkdir -p -- "$rr_registry" && exec 7>>"$rr_registry/guard" || rc=125
+    umask "$previous_mask"
+    return "$rc"
+}
+
+# Called under the guard. Only locked leases are live. Stale leases are never
+# reused, so an unlocked one can be unlinked without splitting a live lock.
+rr_scan() {
+    local mode=$1 lease names record since name rc
+    for lease in "$rr_registry"/lease.*; do
+        [[ -e $lease || -L $lease ]] || continue
+        [[ -f $lease && ! -L $lease ]] || { echo "Invalid resource lease: $lease" >&2; return 125; }
+        if flock -n -E 75 "$lease" true; then
+            rm -- "$lease" || return 125
+            continue
+        else
+            rc=$?
+            (( rc == 75 )) || return 125
+        fi
+        { IFS= read -r names && IFS= read -r since && IFS= read -r record; } <"$lease" || {
+            echo "Incomplete active resource lease: $lease" >&2; return 125
+        }
+        if [[ $mode == list ]]; then
+            printf '%s\t%s\n' "$since" "$record"
+        else
+            for name in "${rr_resources[@]}"; do
+                if [[ " $names " == *" $name "* ]]; then
+                    rr_busy="$name held by $record"
+                    return 75
+                fi
+            done
+        fi
+    done
+    return 0
+}
+'''
+
+RESOURCE_ACQUIRE = RESOURCE_REGISTRY + r'''
+rr_try_claim() {
+    local lease since user
+    rr_scan claim || return $?
+    lease=$(mktemp -- "$rr_registry/lease.XXXXXXXX") && exec 8<>"$lease" && flock -x 8 || return 125
+    if [[ -n ${rr_shared_dir:-} ]]; then chmod 660 -- "$lease" || return 125; fi
+    since=$(date -u +%Y-%m-%dT%H:%M:%SZ) && user=$(id -un 2>/dev/null || id -u) || return 125
+    printf '%s\n%s\t%s\n%s\n' "${rr_resources[*]}" "$since" "$user" "$rr_owner_record" >&8 || return 125
+}
+
+rr_acquire() {
+    local deadline=$((SECONDS + rr_wait)) rc previous=''
+    rr_open_registry || return 125
+    while :; do
+        flock -x 7 || return 125
+        rr_try_claim
+        rc=$?
+        flock -u 7 || return 125
+        case $rc in
+            0) rm -f -- waiting-resources || return 125; return 0 ;;
+            75)
+                if [[ $rr_busy != "$previous" ]]; then
+                    printf 'Resource busy: %s\n' "$rr_busy" >&2
+                    previous=$rr_busy
+                fi
+                if (( SECONDS >= deadline )); then
+                    echo "Resources unavailable after ${rr_wait}s; task command did not start." >&2
+                    return 75
+                fi
+                : > waiting-resources || return 125
+                sleep 1 || return 125 ;;
+            *) return 125 ;;
+        esac
+    done
+}
+'''
+
+
+def resource_wrapper(project, rid, task_name, key, receipt):
+    import getpass
+
+    names = receipt.get("resources", [])
+    if not names:
+        return "rr_resources=()\n", {}
+    owner = os.environ.get("RUNRELAY_OWNER") or getpass.getuser()
+    if not owner.isprintable() or len(owner) > 128:
+        raise ValueError("RUNRELAY_OWNER must be printable and at most 128 characters")
+    record = {"owner": owner, "project": project.name, "task": task_name, "run_id": rid,
+              "request_id": key, "remote_dir": project.run_dir(rid), "resources": names}
+    setup = (RESOURCE_ACQUIRE + "\nrr_shared_dir=" + shlex.quote(project.resource_dir or "")
+             + "\nrr_resources=(" + shlex.join(names) + ")\n"
+             + f"rr_wait={receipt['resource_wait']}\nrr_owner_record=" + shlex.quote(json.dumps(record)) + "\n")
+    return setup, {"resources": names, "owner": owner}
+
+
+def list_resources(host, resource_dir, as_json):
+    # Copy the snapshot under the guard, then release it before writing to SSH.
+    script = RESOURCE_REGISTRY + r"""
+set -eu
+rr_shared_dir=$1
+rr_open_registry
+flock -x 7
+snapshot=$(rr_scan list)
+exec 7>&-
+[[ -z $snapshot ]] || printf '%s\n' "$snapshot"
+"""
+    try:
+        output = ssh(host, bash_command(script, resource_dir or ""), stdout=subprocess.PIPE, text=True).stdout
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Could not inspect resource locks on {host} (exit {exc.returncode})") from exc
+    rows = []
+    for line in output.splitlines():
+        since, user, data = line.split("\t", 2)
+        record = json.loads(data)
+        names = record.pop("resources")
+        rows.extend({"name": name, **record, "ssh_user": user, "acquired_at": since} for name in names)
+    rows.sort(key=lambda r: r["name"])
+    if as_json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+    elif rows:
+        print("RESOURCE  OWNER  SSH USER  PROJECT  TASK  RUN ID  ACQUIRED (UTC)")
+        for row in rows:
+            print(f'{row["name"]}  {row["owner"]}  {row["ssh_user"]}  {row["project"]}  {json.dumps(row["task"], ensure_ascii=False)}  '
+                  f'{row["run_id"]}  {row["acquired_at"]}')
+    else:
+        print("No RunRelay resources held in this registry.")
+
+
 WORKER = 'cd -- "$(dirname -- "$0")" || exit 125\nmkdir -- claimed 2>/dev/null || exit 125\n' + RUNNER_ID + r'''
 entry=../.history/${PWD##*/}
 if ! { mkdir -- "$entry" && { printf '%s\n' "$1" && cat metadata.json; } >"$entry/record.tmp" &&
@@ -745,10 +920,20 @@ if ! { mkdir -- "$entry" && { printf '%s\n' "$1" && cat metadata.json; } >"$entr
     printf '125\n' >exit.tmp && mv -- exit.tmp exit
     exit 125
 fi
+rc=0
+if (( ${#rr_resources[@]} )); then
+    rr_acquire
+    rc=$?
+    exec 7>&-
+fi
 export RUNRELAY_DIAGNOSTICS_DIR="$PWD/diagnostics"
 export RUNRELAY_ARTIFACTS_DIR="$PWD/artifacts"
-(mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" "$RUNRELAY_ARTIFACTS_DIR" && cd src && bash -c "$runrelay_command")
-rc=$?
+if (( rc == 0 )); then
+    (mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" "$RUNRELAY_ARTIFACTS_DIR" && cd src && bash -c "$runrelay_command")
+    rc=$?
+fi
+# Closing (instead of unlocking) also protects foreground children if the worker dies.
+if (( ${#rr_resources[@]} )); then exec 8>&-; fi
 # Commit the authoritative result before caching it in history. If the worker
 # stops between these writes, both history and wait can still use the exit file.
 printf '%s\n' "$rc" >exit.tmp && mv -- exit.tmp exit || exit 125
@@ -916,7 +1101,9 @@ def submit(project, task_name, key, load_input, id_output, experiment=None):
                                 "./", f"{project.host}:{stage}"], cwd=source.root, input=source.files, check=True)
             metadata = {**record, "run_id": rid, "submitted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                         "client_version": VERSION, "history_retention_seconds": project.retention}
-            wrapper = f"set -- {project.retention}\nrunrelay_command=" + shlex.quote(source.command) + "\n" + WORKER
+            setup, allocation = resource_wrapper(project, rid, task_name, key, source.receipt)
+            metadata.update(allocation)
+            wrapper = setup + f"set -- {project.retention}\nrunrelay_command=" + shlex.quote(source.command) + "\n" + WORKER
             payload = (json.dumps(source.receipt) + "\n" + json.dumps(metadata) + "\n" + wrapper).encode()
             wire = hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload
             reply, _ = client.communicate(wire)
@@ -948,7 +1135,7 @@ def wait_for_task(project, rid, output, timeout):
             raise ValueError(timeout_message) from error
         except (OSError, subprocess.CalledProcessError) as error:
             raise ValueError(f"Cannot read remote status from {project.host}. Resume with wait {rid} on the same target.") from error
-        if state != "running":
+        if state not in ("running", "waiting_resources"):
             break
         delay = interval if deadline is None else min(interval, max(0, deadline - time.monotonic()))
         time.sleep(delay)
@@ -976,7 +1163,7 @@ def wait_for_task(project, rid, output, timeout):
     return code
 
 
-def check_remote_capabilities(project, exports, venv):
+def check_remote_capabilities(project, exports, venv, needs_resources=False):
     host = project.host
     for tool in ("ssh", "rsync"):
         if not shutil.which(tool):
@@ -1017,6 +1204,19 @@ if [[ -e $1/.history || -L $1/.history ]]; then
         { echo "Invalid or unwritable history directory: $1/.history" >&2; exit 1; }
 fi
 ''', project.directory))
+    if needs_resources:
+        probe_locks = RESOURCE_REGISTRY + """
+set -eu
+rr_shared_dir=$1
+rr_open_registry
+flock -x 7
+if flock -n -E 75 "$rr_registry/guard" true; then
+    echo "Resource registry does not enforce exclusive locks" >&2; exit 1
+else
+    [[ $? == 75 ]]
+fi
+"""
+        checks.append(bash_command(probe_locks, project.resource_dir or ""))
     if venv:
         checks.extend([*exports, 'test -x "$VIRTUAL_ENV/bin/python" || '
                        '{ echo "Invalid venv: $VIRTUAL_ENV" >&2; exit 1; }'])
@@ -1067,6 +1267,7 @@ def run_receipt(settings, root, spec, target_name, host, venv):
         spec = {"command": spec}
     receipt = {**settings, "git_commit": head.stdout.strip() or None, "command": spec["command"],
                "cwd": str(PurePosixPath(spec.get("cwd", "."))), "target": target_name, "host": host, "venv": venv}
+    receipt.update(task_resources(spec))
     if spec.get("deps"):
         receipt["deps"] = spec["deps"]
     return receipt
@@ -1240,6 +1441,12 @@ def compare_runs(base, candidate):
                 changes[key] = {"baseline": a[key], "candidate": b[key]}
                 if key != "git_commit":
                     reasons.append(f"{key} differs")
+        if a.get("resources", []) != b.get("resources", []):
+            changes["resources"] = {"baseline": a.get("resources", []), "candidate": b.get("resources", [])}
+            reasons.append("Named resources differ")
+        if a.get("resource_dir") != b.get("resource_dir"):
+            changes["resource_dir"] = {"baseline": a.get("resource_dir"), "candidate": b.get("resource_dir")}
+            reasons.append("Resource registries differ")
         if a.get("deps", {}) != b.get("deps", {}):
             changes["deps"] = {"baseline": a.get("deps", {}), "candidate": b.get("deps", {})}
             reasons.append("Dependency bundles differ")
@@ -1292,6 +1499,8 @@ def display_inspection(run):
     else:
         for key in ("git_commit", "target", "venv", "cwd", "command", "environment", "snapshot_sha256"):
             print(f"{key}: {json.dumps(receipt[key])}")
+        if receipt.get("resources"):
+            print(f"Resources: {', '.join(receipt['resources'])} (wait {receipt['resource_wait']}s)")
         if receipt.get("deps"):
             print("Dependency bundles:", json.dumps(receipt["deps"], sort_keys=True))
         print(f"Files ({len(receipt['files'])}):")
@@ -1334,6 +1543,8 @@ def load_task(cfg, root, target, name, project, task):
     exports = env_exports(target.get("env", {}), venv)
     command = task_command(cfg["tasks"], task, files, exports, settings["env_keys"])
     receipt = run_receipt(settings, root, cfg["tasks"][task], name, project.host, venv)
+    if receipt.get("resources") and project.resource_dir:
+        receipt["resource_dir"] = project.resource_dir
     return TaskInput(root, files, command, receipt)
 
 
@@ -2301,6 +2512,7 @@ def main():
     register.add_argument("name")
     register.add_argument("--host", required=True)
     register.add_argument("--venv")
+    register.add_argument("--resource-dir", help="pre-provisioned host-local lock directory shared by cooperating SSH accounts")
     register.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
     init = subs.add_parser("init", help="create a portable config in a Git project")
     init.add_argument("--target", required=True)
@@ -2311,12 +2523,16 @@ def main():
     choice = init.add_mutually_exclusive_group(required=True)
     choice.add_argument("--script", help="project-relative Bash script")
     choice.add_argument("--command", help="remote shell command for the task")
+    init.add_argument("--resource", action="append", help="exclusive host resource for this task (repeatable)")
+    init.add_argument("--resource-wait", type=int, help="seconds to wait for all resources (default: 0)")
     init.add_argument("--name", default="test", help="task name (default: test)")
     init.add_argument("--include", action="append", default=[], help="additional Git pathspec")
     init.add_argument("--cwd", default=".", help="working directory in the uploaded project")
     init.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                       help="literal task environment variable")
     subs.add_parser("doctor", help="check manifest, transport tools and target environment")
+    resources = subs.add_parser("resources", help="list named resources held by RunRelay on the SSH host")
+    resources.add_argument("--json", action="store_true", help="include holder, run ID and remote directory")
     listing = subs.add_parser("history", help="list this project's retained runs, newest first")
     listing.add_argument("--json", action="store_true", help="print machine-readable run records")
     artifacts = subs.add_parser("artifacts", help="list or retrieve published remote files")
@@ -2395,20 +2611,27 @@ def main():
         env_exports(env, args.venv)
         target = {"host": safe_name(args.host), "venv": args.venv, "env": env}
         target.update(storage_options(args))
+        if args.resource_dir is not None:
+            target["resource_dir"] = shared_resource_dir(args.resource_dir)
         write_config(target_path(args.name), target)
         return
     if args.action == "init":
         init_project(args, cfg_path)
         return
-    cfg = json.loads(cfg_path.read_text())
+    # A registered target is enough for a host-wide resource query outside a project.
+    cfg = {} if args.action == "resources" and args.target and not args.config else json.loads(cfg_path.read_text())
     name = args.target or cfg.get("target")
     target = json.loads(target_path(name).read_text()) if name else cfg
+    if args.action == "resources":
+        list_resources(safe_name(target["host"]), shared_resource_dir(target.get("resource_dir")), args.json)
+        return
     root_setting = cfg.get("remote_root", target.get("remote_root", DEFAULT_REMOTE_ROOT))
     if args.root_override is not None:
         root_setting = args.root_override
     retention = cfg.get("history_retention", target.get("history_retention", DEFAULT_HISTORY_RETENTION))
     project = RemoteProject(
-        safe_name(target["host"]), safe_name(cfg["project"]), remote_root(root_setting), retention_seconds(retention)
+        safe_name(target["host"]), safe_name(cfg["project"]), remote_root(root_setting), retention_seconds(retention),
+        shared_resource_dir(target.get("resource_dir"))
     )
     if args.action == "deps":
         if args.deps_action == "install":
@@ -2490,7 +2713,8 @@ def main():
             raise ValueError("tasks must be a nonempty JSON object")
         for task_name in tasks:
             task_command(tasks, task_name, files, exports)
-        check_remote_capabilities(project, exports, venv)
+        needs_resources = any(isinstance(spec, dict) and spec.get("resources") for spec in tasks.values())
+        check_remote_capabilities(project, exports, venv, needs_resources)
         count = len(files[:-1].split(b"\0"))
         print(f"OK: {project.host}, {project.directory}, {count} files, history {project.retention}s")
         return
@@ -2518,7 +2742,7 @@ def main():
         state = read_state(project.host, run)
         print(state)
         if args.action == "result":
-            if state == "running":
+            if state in ("running", "waiting_resources"):
                 sys.exit(75)
             sys.exit(int(state) if state.isdigit() else 125)
 

@@ -21,6 +21,8 @@ jobs:
           rustc --version
       - name: Check CLI regressions
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Verify shared resource locks across two Unix accounts
+        run: sudo python3 tests/test_resources.py CrossAccountTests -v
       - name: Run loopback SSH and rsync integration
         run: bash tests/loopback.sh
       - name: Build release archive

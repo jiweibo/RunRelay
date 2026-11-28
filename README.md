@@ -6,7 +6,7 @@ RunRelay 让你在 macOS 或 Linux 上编辑代码，用一条命令把选定的
 
 每次新运行都有独立的源码目录和运行 ID。本地改动可以直接验证，无需先提交或推送到 Git。服务器通过 SSH 接收文件和命令，无需常驻 RunRelay 服务；任务依赖、模型及数据可以预先放在内网。普通 Bash 脚本即可接入；仓库也提供一个完整的 vLLM 压测与 Perfetto 分析示例。[示例说明](examples/vllm/README.md)
 
-[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [Python 离线依赖包](#python-离线依赖包) · [Go 和 Rust 离线构建](#go-和-rust-离线构建) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
+[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [共享 GPU 与命名资源](#共享-gpu-与命名资源) · [Python 离线依赖包](#python-离线依赖包) · [Go 和 Rust 离线构建](#go-和-rust-离线构建) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
 
 ## 安装依赖
 
@@ -135,6 +135,66 @@ runrelay add-target staging --host build-staging --venv /opt/venvs/service \
 runrelay --target staging doctor
 runrelay --target staging run unit
 ```
+
+## 共享 GPU 与命名资源
+
+从 v0.1.012 起，多个项目、终端或 Agent 可以在同一台 Linux 主机上协调 GPU、端口等独占资源。任务在远端取得所声明的全部资源后才开始执行。下面的任务预留第 0 张卡和服务端口，最多等 120 秒。使用 `runrelay init` 创建任务时，也可传入 `--resource gpu0 --resource port:18901 --resource-wait 120`。
+
+```json
+{
+  "tasks": {
+    "bench": {
+      "command": ["bash", "scripts/benchmark.sh"],
+      "env": {"CUDA_VISIBLE_DEVICES": "0", "PORT": "18901"},
+      "resources": ["gpu0", "port:18901"],
+      "resource_wait": 120
+    }
+  }
+}
+```
+
+```sh
+rid=$(RUNRELAY_OWNER=perf-agent-a runrelay start bench)
+runrelay --target lab resources --json
+runrelay status "$rid"
+runrelay wait "$rid" --timeout 900
+```
+
+- **查询占用。** `runrelay resources` 每行展示一项已占用资源及其提交者、SSH 用户、项目、任务、运行 ID 和取得时间。`--json` 还包含请求 ID 和远端运行目录。显式指定已注册的 `--target` 时，可以从项目目录之外查询。`RUNRELAY_OWNER` 是便于联系的提交者标签，默认取客户端用户名。
+- **冲突与等待。** `resource_wait` 默认为 `0`。冲突时用户命令不会启动，运行退出码为 `75`，日志给出持有者及运行 ID。正整数表示在远端等待的秒数，等待状态为 `waiting_resources`。等待期间保留已有 run ID，不占用所申请资源中的任何一项。多个等待者轮询竞争，顺序不保证先进先出。`wait --timeout` 只限制本地观察时间，之后可继续等待同一 ID。已因资源冲突结束的任务若需重试，请使用新的请求 ID。
+- **释放。** 远端 worker 用 Linux `flock` 持有整组资源。SSH 断线后，已启动的任务继续持锁。最后一个持有该文件描述符的进程退出时，内核释放锁；后续申请或查询会清理闲置记录。历史保留时间与锁的有效期独立。保留存活任务的锁文件，删除它可能破坏互斥。
+- **作用域。** 默认登记在远端登录用户的 `~/.runrelay/.resources/<boot-id>/`，同机同账号即使使用不同项目、SSH 别名或 `remote_root` 也能协调。需要不同 SSH 账号互相可见时，把各目标的 `resource_dir` 指向同一个主机本地目录。命名资源只协调使用同一登记目录、并且声明了相同名称的 RunRelay 任务。
+
+**跨账号配置。** 例如由管理员给已有的受信任 Unix 组 `gpu-team` 准备专用目录，再由各客户端注册目标。setgid 位让新建锁继承团队的组。目录需支持 `flock` 且对组成员可写。源码、日志、虚拟环境仍保存在各项目自己的 `remote_root` 中。
+
+```sh
+# 服务器，管理员执行一次
+sudo install -d -o root -g gpu-team -m 2770 /var/lib/runrelay-gpu-locks
+
+# 客户端
+runrelay add-target shared-lab --host gpu-box --resource-dir /var/lib/runrelay-gpu-locks
+runrelay --target shared-lab doctor
+```
+
+**压测实践**
+
+1. 团队统一命名并核对实际设备。用 `nvidia-smi -L` 建立稳定的 GPU UUID 对照；例如全队都使用 `gpu:<UUID>`，并将任务的 `CUDA_VISIBLE_DEVICES` 设为对应设备。资源名忽略大小写，`gpu0` 和 `gpu:<UUID>` 仍是两个不同的键。RunRelay 不会自动设置 CUDA 变量、探测空卡或绑定端口。开测前可用 `nvidia-smi` 和 `ss -ltn` 排查登记之外的进程与监听端口。
+2. 将服务启动、预热、压测、采样和清理放在同一前台任务内。一次声明所有会用到的卡和端口。用 `trap` 停止本任务启动的服务并 `wait`，避免后台进程超出资源使用周期。多卡并行任务声明每一张卡；整卡与 MIG 分片混用时，要求物理卡独占的基准测试和可能干扰它的任务应约定公共的物理卡键。
+3. 基线和候选使用相同的物理 GPU、驱动、功耗设置、并发度、输入长度和预热方案。把设备与负载条件记录到 `inspect_env` 或指标的 `conditions`。分开运行 profile 和正式计时，再用 `experiment` 做成对重复测量。`inspect --json` 的 `receipt.resources` 记录本次声明；两次运行的资源集合或登记目录不同，`compare` 会给出不可比结果。
+
+**已有 Slurm 的集群。** 从允许提交作业的节点，用 RunRelay 任务以前台 `srun` 申请 GPU。将服务和 client 放在同一个 Slurm job step 内，让 Slurm 设置实际的 CUDA 可见设备。下面的任务只使用调度器分配，无需声明登录节点的 `gpu0`。
+
+```json
+{
+  "tasks": {
+    "bench-slurm": {
+      "command": ["srun", "--nodes=1", "--ntasks=1", "--gres=gpu:1", "--time=00:20:00", "bash", "scripts/benchmark.sh"]
+    }
+  }
+}
+```
+
+按站点配置补充 partition 和 account，确保计算节点能访问上传快照、虚拟环境、数据和诊断目录。脚本在 job step 内记录 `SLURM_JOB_ID`、节点名和实际 GPU UUID，端口使用站点分配或预留的端口。严格对比可按集群政策申请独占节点。前台 `srun` 会将作业退出码带回 RunRelay；后台提交后立即返回的脚本记录的是提交结果。[Slurm srun 文档](https://slurm.schedmd.com/srun.html)
 
 ## Python 离线依赖包
 
@@ -272,7 +332,7 @@ runrelay run unit
 
 **网络中断。** 发起昂贵任务前，可以指定 `runrelay run bench --request-id gpu-check-42`。启动确认丢失后，用同一目标和任务重试原命令，会接回已发布的运行。上传尚未完成时，重试会从当前本地工作树重新上传。主动开启另一轮测试时使用新请求 ID。普通提交会自动生成请求 ID，写入标准错误，运行 ID 输出到标准输出首行。`wait --timeout` 限制本机的等待时长，后台任务可以稍后接回。
 
-**结果与日志。** `status` 输出数字时，该数字是远端退出码，`result` 返回相同退出码；运行中输出 `running`，`result` 返回 75。输出 `interrupted` 或 `unknown` 表示没有确认的退出码，`result` 返回 125。`run` 和 `wait` 在任务失败后把日志尾部及本地路径写到标准错误。下载包含 `output.log` 和 `report.json`，并在可用时包含元数据和退出记录。项目日志可写入 `$RUNRELAY_DIAGNOSTICS_DIR`；下载按文件名顺序选择顶层最多 12 个符合命名规则的普通文件，文件名须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，每个保留末尾最多 1 MiB。大文件的原始和下载大小可在 `report.json` 中核对。
+**结果与日志。** `status` 输出数字时，该数字是远端退出码，`result` 返回相同退出码；执行中输出 `running`，等待命名资源时输出 `waiting_resources`，两种状态下 `result` 都返回 75。输出 `interrupted` 或 `unknown` 表示没有确认的退出码，`result` 返回 125。`run` 和 `wait` 在任务失败后把日志尾部及本地路径写到标准错误。下载包含 `output.log` 和 `report.json`，并在可用时包含元数据和退出记录。项目日志可写入 `$RUNRELAY_DIAGNOSTICS_DIR`；下载按文件名顺序选择顶层最多 12 个符合命名规则的普通文件，文件名须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，每个保留末尾最多 1 MiB。大文件的原始和下载大小可在 `report.json` 中核对。
 
 **存储与保留。** 远端源码默认位于 `~/.runrelay/<项目>/<运行ID>/src/`。执行 `history` 或提交新任务时，RunRelay 会清理当前项目过期的历史索引。默认保留期从任务结束起算，运行目录、日志和 profile 由使用者管理，索引过期后仍可用已知 ID 查询保留的目录。远端 `.requests/` 单独保存重试绑定。本机请求记录默认在 `~/.local/state/runrelay/`，诊断在 `~/.cache/runrelay/<主机>/<项目>/`，分别遵循 `XDG_STATE_HOME` 和 `XDG_CACHE_HOME`。
 

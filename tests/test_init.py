@@ -26,6 +26,16 @@ class InitTests(unittest.TestCase):
         return subprocess.run([str(ROOT / executable), *args], cwd=self.repo, env=self.env,
                               check=check, capture_output=True, text=True)
 
+    def test_init_resource_flags_and_shared_target(self):
+        self.cli("init", "--target", "lab", "--script", "build.sh", "--resource", "gpu0",
+                 "--resource", "port:18901", "--resource-wait", "30")
+        spec = json.loads((self.repo / "runrelay.json").read_text())["tasks"]["test"]
+        self.assertEqual(spec["resources"], ["gpu0", "port:18901"])
+        self.assertEqual(spec["resource_wait"], 30)
+        self.cli("add-target", "lab", "--host", "gpu", "--resource-dir", "/srv/relay-team")
+        target = Path(self.env["XDG_CONFIG_HOME"]) / "runrelay/targets/lab.json"
+        self.assertEqual(json.loads(target.read_text())["resource_dir"], "/srv/relay-team")
+
     def test_named_task_and_standalone_install(self):
         # An installation containing only the CLI can configure general tasks.
         installed = self.bin / "runrelay"

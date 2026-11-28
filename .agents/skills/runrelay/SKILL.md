@@ -1,6 +1,6 @@
 ---
 name: runrelay
-description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse from pinned requirements or uv.lock, or build Go and Rust projects with offline vendor bundles, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
+description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse from pinned requirements or uv.lock, or build Go and Rust projects with offline vendor bundles, coordinate shared GPUs or ports, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
 ---
 
 # RunRelay
@@ -29,6 +29,12 @@ For uv projects on v0.1.011 or newer, use `runrelay deps prepare --project PROJE
 On v0.1.010 or newer, select a Go module root with `go.mod` or a Cargo workspace root with `Cargo.toml` and `Cargo.lock`. From the client use `runrelay deps prepare --kind go --source MODULE --output NEW_DIRECTORY` or use `--kind rust` for Cargo. Save the digest from stdout. Select the actual project target and run `runrelay deps install DIRECTORY --sha256 DIGEST --json`. A cache hit returns zero uploaded bytes. The target needs the project's compiler, linker and any native libraries.
 
 Bind the digest under the matching task's `deps` key, for example `"deps": {"rust": "DIGEST"}`. Set the task working directory to the same module or workspace and include the source, lock files and local Cargo path dependencies in the snapshot. Exclude a pre-existing Go vendor directory. Execute the requested Go command in vendor mode or Cargo command with `--frozen`, then inspect the run result and `receipt.deps`. If the snapshot and pinned bundle differ, check the include list and prepare a new bundle for the intended dependency files.
+
+## Coordinate a shared GPU or port
+
+On v0.1.012 or newer, use the team's canonical resource names in the task's `resources` array. Match the selected physical device and service port to the actual task settings. Set `resource_wait` in seconds for a bounded wait. Set the local `RUNRELAY_OWNER` label when it helps identify concurrent agents. Run `runrelay resources --json` to inspect the holders; the remote worker atomically claims the whole set. A listing is a snapshot and makes no reservation.
+
+If status is `waiting_resources`, continue waiting on the original run ID. A completed exit 75 with “Resource busy” identifies a failed acquisition; consult the holder's project and run ID before creating a new submission. A local wait timeout leaves the remote job active. Keep server, client and cleanup in the same foreground task, and wait for child processes. For Slurm targets use a foreground `srun` command with the site's GPU allocation settings and capture actual GPU and job identity inside the step.
 
 ## Submit once
 
