@@ -6,7 +6,46 @@ RunRelay 让你在 macOS 或 Linux 上编辑代码，用一条命令把选定的
 
 每次新运行都有独立的源码目录和运行 ID。本地改动可以直接验证，无需先提交或推送到 Git。服务器通过 SSH 接收文件和命令，无需常驻 RunRelay 服务；任务依赖、模型及数据可以预先放在内网。普通 Bash 脚本即可接入；仓库也提供一个完整的 vLLM 压测与 Perfetto 分析示例。[示例说明](examples/vllm/README.md)
 
-[安装](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
+[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
+
+## 安装依赖
+
+运行 RunRelay 的**客户端**需要 Python 3.8+、Git、OpenSSH 客户端和 rsync。在线安装还需要 curl 和访问 GitHub 的网络。如果从 Mac 向 Ubuntu GPU 服务器提交任务，在 Mac 上执行客户端步骤，在 GPU 服务器上执行远端步骤。
+
+### macOS 客户端
+
+macOS 自带 OpenSSH 客户端和 curl。已安装 Homebrew 时，可用下面的命令准备 Python 3、Git 和 rsync，并让当前终端优先使用 Homebrew 的程序。[Homebrew 安装说明](https://brew.sh/)
+
+```sh
+brew install python git rsync
+export PATH="$(brew --prefix)/bin:$PATH"
+python3 --version
+command -v rsync
+```
+
+确认 Python 版本满足要求，并检查 `command -v rsync` 是否显示 Homebrew 安装目录中的路径。已有工具满足版本和参数要求时，可以直接安装 RunRelay。
+
+### Ubuntu 客户端
+
+在用于编辑代码、发起任务的 Ubuntu 电脑上执行。以下 apt 命令适用于 Ubuntu 22.04 和 24.04，curl 和 CA 证书供安装器通过 HTTPS 访问 GitHub。
+
+```sh
+sudo apt-get update
+sudo apt-get install python3 git openssh-client rsync curl ca-certificates
+```
+
+### Ubuntu 远端服务器
+
+在执行任务的服务器上执行。生产网限制外网访问时，可使用内网 Ubuntu 软件源。已能通过 SSH 登录的服务器可以沿用现有 SSH 服务。
+
+```sh
+sudo apt-get update
+sudo apt-get install openssh-server bash rsync coreutils findutils util-linux
+```
+
+`coreutils` 提供 `nohup`、`sha256sum`、`stat` 和 `dd`，`findutils` 提供 GNU `find`，`util-linux` 提供 `flock`。远端账号还需能读取 Linux 的 `/proc`，并能写入支持文件锁和目录原子重命名的运行目录。远端 Git、Python 环境、GPU 驱动及 vLLM 等依赖按项目任务准备。
+
+**验证两端。** 两端的 rsync 都需要支持 `--from0` 和 `--copy-dest`。在客户端安装 CLI、注册 SSH 目标并生成 `runrelay.json` 后，从项目目录执行 `runrelay doctor`。它会实际试用两端的 rsync 参数，并检查 SSH 登录和远端工具。[快速开始](#快速开始)
 
 ## 安装
 
@@ -17,12 +56,6 @@ curl -fsSL https://raw.githubusercontent.com/jiweibo/RunRelay/main/install.sh | 
 ```
 
 默认安装到 `~/.local/bin/runrelay`。如果该目录还没有加入 PATH，按安装器提示执行 `export PATH="$HOME/.local/bin:$PATH"`，再运行 `runrelay --version`。安装器会校验下载内容，试运行版本命令，再原子替换旧程序。可在安装前导出 `RUNRELAY_INSTALL_DIR` 修改目的目录，或导出 `RUNRELAY_REF` 指定 CLI 的提交 SHA 或分支，默认取 `main`。离线客户端可从源码目录执行 `mkdir -p "$HOME/.local/bin" && install -m 755 runrelay "$HOME/.local/bin/runrelay"`。
-
-| 位置 | 运行条件 |
-| --- | --- |
-| macOS / Linux 客户端 | Python 3.8+、Git、OpenSSH 客户端、rsync。在线安装另需 curl 和访问 GitHub 的网络。 |
-| Linux 服务器 | 可免交互登录的 SSH 账号、Bash、rsync、nohup、flock（util-linux）、GNU find 和 coreutils（包括 sha256sum、stat、dd），以及可读的 procfs。运行目录所在文件系统须支持文件锁和目录原子重命名。 |
-| 项目环境 | 两端的 rsync 均须支持 `--from0` 和 `--copy-dest`。按任务需要在远端准备编译器、Python 环境、GPU 驱动或数据。 |
 
 ## 快速开始
 
