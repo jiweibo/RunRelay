@@ -102,7 +102,11 @@ runrelay run smoke
 
 ## 项目配置
 
-`runrelay init` 创建可以随源码提交的 `runrelay.json`。文件清单和任务属于项目；SSH 别名、虚拟环境、机器特有的数据路径可放在客户端目标文件中。下面是一个使用远端 pytest 的项目配置。[通用配置模板](runrelay.json.example)
+`runrelay init` 默认在当前目录生成 `runrelay.json`。需要写入其他路径时，使用 `runrelay --config PATH init ...`。
+
+读取项目配置时，RunRelay 优先使用 `--config` 指定的路径，该文件读取或解析失败时直接报错。省略 `--config` 时，先读取当前目录的 `runrelay.json`，文件缺失时再读取同目录的 `.runrelay.json`。
+
+文件清单和任务定义放在项目配置中，可以随源码提交。SSH 别名、虚拟环境、机器特有的数据路径可放在客户端目标文件中。下面是一个使用远端 pytest 的项目配置。[通用配置模板](runrelay.json.example)
 
 ```json
 {
@@ -259,7 +263,7 @@ RunRelay 按远端的 Python 版本、Linux 架构和 ABI 从 uv 导出的候选
 
 **准备工具。** Go 模块需要客户端 Go 1.18+，Rust 项目需要支持 `cargo vendor` 的 Cargo。服务器需提供 Python 3.8+ 标准库以接收依赖包，以及与项目匹配的 Go 或 Rust 工具链、链接器和系统开发库。macOS 可用 `brew install go` 或 `brew install rust`。Ubuntu 可用 `golang-go` 或 `cargo rustc build-essential`，请按项目的 `go.mod`、Rust edition 或 `rust-toolchain.toml` 核对工具链版本。
 
-**在客户端准备和上传。** 在含有 `runrelay.json` 的项目下执行相应命令。将 `--source` 指向 Go 模块根目录或含 `Cargo.lock` 的 Rust 工作区根目录。只准备依赖时，可以在任意目录运行，无需 SSH。输出请选择新目录，放在源码同步范围外。
+**在客户端准备和上传。** 在 RunRelay 项目配置所在的目录执行相应命令。将 `--source` 指向 Go 模块根目录或含 `Cargo.lock` 的 Rust 工作区根目录。只准备依赖时，可以在任意目录运行，无需 SSH。输出请选择新目录，放在源码同步范围外。
 
 ```sh
 # Go 项目
@@ -415,7 +419,7 @@ runrelay experiment bench --baseline ../project-baseline --candidate . \
 )
 ```
 
-在配置了 `runrelay.json` 的项目中新建 Codex 会话，或在 Pi 中执行 `/reload`，然后指定真实任务名。例如，Codex 可输入 `$runrelay 运行 unit，若失败就取回错误并修复重测。`，Pi 可输入 `/skill:runrelay 运行 unit，报告运行 ID 和结果。`
+在已配置 RunRelay 的项目中新建 Codex 会话，或在 Pi 中执行 `/reload`，然后指定真实任务名。例如，Codex 可输入 `$runrelay 运行 unit，若失败就取回错误并修复重测。`，Pi 可输入 `/skill:runrelay 运行 unit，报告运行 ID 和结果。`
 
 ## 参与开发
 

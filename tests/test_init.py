@@ -26,6 +26,55 @@ class InitTests(unittest.TestCase):
         return subprocess.run([str(ROOT / executable), *args], cwd=self.repo, env=self.env,
                               check=check, capture_output=True, text=True)
 
+    def write_files_config(self, filename, included_file):
+        (self.repo / included_file).touch()
+        (self.repo / filename).write_text(json.dumps({
+            "project": "test", "host": "lab", "include": [included_file],
+        }))
+
+    def test_reads_dotfile_when_default_is_missing(self):
+        self.write_files_config(".runrelay.json", "dotfile.txt")
+        self.assertEqual(self.cli("files").stdout, "dotfile.txt\n")
+
+    def test_default_and_explicit_config_take_precedence(self):
+        self.write_files_config(".runrelay.json", "dotfile.txt")
+        self.write_files_config("runrelay.json", "default.txt")
+        self.write_files_config("custom.json", "custom.txt")
+        self.assertEqual(self.cli("files").stdout, "default.txt\n")
+        self.assertEqual(self.cli("--config", "custom.json", "files").stdout, "custom.txt\n")
+
+    def test_missing_explicit_config_does_not_fall_back(self):
+        self.write_files_config("runrelay.json", "default.txt")
+        self.write_files_config(".runrelay.json", "dotfile.txt")
+        result = self.cli("--config", "missing.json", "files", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing.json", result.stderr)
+
+    def test_invalid_default_config_does_not_fall_back(self):
+        self.write_files_config(".runrelay.json", "dotfile.txt")
+        (self.repo / "runrelay.json").write_text("{")
+        result = self.cli("files", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Expecting property name", result.stderr)
+
+    def test_missing_default_configs_reports_both_names(self):
+        result = self.cli("files", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Looked for runrelay.json and .runrelay.json", result.stderr)
+
+    def test_init_uses_default_name_with_existing_dotfile(self):
+        self.write_files_config(".runrelay.json", "dotfile.txt")
+        dotfile = self.repo / ".runrelay.json"
+        original = dotfile.read_bytes()
+        self.cli("init", "--target", "lab", "--script", "build.sh")
+        self.assertTrue((self.repo / "runrelay.json").is_file())
+        self.assertEqual(dotfile.read_bytes(), original)
+
+    def test_init_can_write_explicit_config(self):
+        self.cli("--config", ".runrelay.json", "init", "--target", "lab", "--script", "build.sh")
+        self.assertTrue((self.repo / ".runrelay.json").is_file())
+        self.assertFalse((self.repo / "runrelay.json").exists())
+
     def test_init_resource_flags_and_shared_target(self):
         self.cli("init", "--target", "lab", "--script", "build.sh", "--resource", "gpu0",
                  "--resource", "port:18901", "--resource-wait", "30")
