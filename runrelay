@@ -25,6 +25,8 @@ from decimal import Decimal
 
 
 VERSION = "v0.1.012"
+DEFAULT_PROJECT_CONFIG = "runrelay.json"
+FALLBACK_PROJECT_CONFIG = ".runrelay.json"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
 
@@ -62,6 +64,22 @@ def safe_name(value):
 def target_path(name):
     directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return directory / "runrelay" / "targets" / (safe_name(name) + ".json")
+
+
+def read_project_config(config):
+    candidates = (config,) if config is not None else (Path(DEFAULT_PROJECT_CONFIG), Path(FALLBACK_PROJECT_CONFIG))
+    for candidate in candidates:
+        path = candidate.resolve()
+        try:
+            contents = path.read_text()
+        except FileNotFoundError:
+            if config is not None:
+                raise
+            continue
+        return path, json.loads(contents)
+    raise FileNotFoundError(f"No project configuration in {Path.cwd()}. "
+                            f"Looked for {DEFAULT_PROJECT_CONFIG} and {FALLBACK_PROJECT_CONFIG}. "
+                            "Use --config to specify a path.")
 
 
 def remote_root(value):
@@ -2479,7 +2497,9 @@ def install_vendor(project, target, python, directory, meta, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
-    parser.add_argument("--config", help="project configuration (default: runrelay.json)")
+    parser.add_argument("--config", type=Path,
+                        help=f"project configuration (init defaults to {DEFAULT_PROJECT_CONFIG}, "
+                             f"reads try {DEFAULT_PROJECT_CONFIG} then {FALLBACK_PROJECT_CONFIG})")
     parser.add_argument("--remote-root", dest="root_override", help="override remote storage root for this invocation")
     parser.add_argument("--target", help="override the project target for this invocation")
     subs = parser.add_subparsers(dest="action", required=True)
@@ -2604,8 +2624,6 @@ def main():
             profile = json.loads(args.target_info.read_bytes())
             print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir, uv_args))
             return
-    cfg_path = Path(args.config or "runrelay.json").resolve()
-    root = cfg_path.parent
     if args.action == "add-target":
         env = dict(item.split("=", 1) for item in args.env)
         env_exports(env, args.venv)
@@ -2616,15 +2634,19 @@ def main():
         write_config(target_path(args.name), target)
         return
     if args.action == "init":
-        init_project(args, cfg_path)
+        init_project(args, (args.config or Path(DEFAULT_PROJECT_CONFIG)).resolve())
         return
     # A registered target is enough for a host-wide resource query outside a project.
-    cfg = {} if args.action == "resources" and args.target and not args.config else json.loads(cfg_path.read_text())
+    if args.action == "resources" and args.target and args.config is None:
+        cfg_path, cfg = None, {}
+    else:
+        cfg_path, cfg = read_project_config(args.config)
     name = args.target or cfg.get("target")
     target = json.loads(target_path(name).read_text()) if name else cfg
     if args.action == "resources":
         list_resources(safe_name(target["host"]), shared_resource_dir(target.get("resource_dir")), args.json)
         return
+    root = cfg_path.parent
     root_setting = cfg.get("remote_root", target.get("remote_root", DEFAULT_REMOTE_ROOT))
     if args.root_override is not None:
         root_setting = args.root_override

@@ -104,7 +104,11 @@ The CLI now exits with code `7`. Standard error shows `Expected ready, got <pend
 
 ## Project configuration
 
-`runrelay init` creates a `runrelay.json` you can commit with your source. Keep file selection and task definitions in the project. Put SSH aliases, virtual environments, and machine-specific data paths in the client-side target configuration. This example runs pytest on the server. [Configuration template](runrelay.json.example)
+`runrelay init` creates `runrelay.json` in the current directory by default. To write to a different path, use `runrelay --config PATH init ...`.
+
+When reading project configuration, RunRelay uses the path supplied with `--config` and reports any error with that file directly. With no `--config`, it tries `runrelay.json` in the current directory. If that file is missing, it tries `.runrelay.json` in the same directory.
+
+Keep file selection and task definitions in the project configuration and commit it with your source. Put SSH aliases, virtual environments, and machine-specific data paths in the client-side target configuration. This example runs pytest on the server. [Configuration template](runrelay.json.example)
 
 ```json
 {
@@ -261,7 +265,7 @@ Since v0.1.010, a connected client can use Go or Cargo to vendor third-party sou
 
 **Toolchains.** The client needs Go 1.18+ for Go modules or a version of Cargo supporting `cargo vendor` for Rust projects. The server needs the Python 3.8+ standard library to receive bundles, plus the project's Go or Rust toolchain, linker, and system development libraries. On macOS, use `brew install go` or `brew install rust`. Ubuntu provides `golang-go` or `cargo rustc build-essential`. Check versions against `go.mod`, the Rust edition, or `rust-toolchain.toml`.
 
-**Prepare and upload.** Run the relevant pair of commands from the project containing `runrelay.json`. Set `--source` to the Go module root or to the Rust workspace root containing `Cargo.lock`. Preparation alone works from any directory without SSH. Choose a new output directory outside the source upload.
+**Prepare and upload.** Run the relevant pair of commands from the directory containing the RunRelay project configuration. Set `--source` to the Go module root or to the Rust workspace root containing `Cargo.lock`. Preparation alone works from any directory without SSH. Choose a new output directory outside the source upload.
 
 ```sh
 # Go project
@@ -381,7 +385,7 @@ printf '%s\n' '{"values":{"throughput":1200},"conditions":{"dataset":"sample-v2"
 mv "$RUNRELAY_DIAGNOSTICS_DIR/metrics.tmp" "$RUNRELAY_DIAGNOSTICS_DIR/metrics.json"
 ```
 
-Define metric rules at the top level of `runrelay.json`. The following rule allows throughput to fall up to 3% below the baseline. For latency, use `"direction": "lower"`. Before the task starts, its receipt records SHA-256 digests of uploaded files so you can distinguish two uncommitted working trees at the same Git commit.
+Define metric rules at the top level of the project configuration. The following rule allows throughput to fall up to 3% below the baseline. For latency, use `"direction": "lower"`. Before the task starts, its receipt records SHA-256 digests of uploaded files so you can distinguish two uncommitted working trees at the same Git commit.
 
 ```json
 {
@@ -417,7 +421,7 @@ Install the shared skill on the client that runs RunRelay. If you already have t
 )
 ```
 
-Start a new Codex session in a project with `runrelay.json`, or run `/reload` in Pi. Use a task name defined in that project.
+Start a new Codex session in a project with a RunRelay configuration, or run `/reload` in Pi. Use a task name defined in that project.
 
 - **Codex** `$runrelay Run unit. If it fails, fetch the error, fix it, and rerun the test.`
 - **Pi** `/skill:runrelay Run unit and report the run ID and result.`

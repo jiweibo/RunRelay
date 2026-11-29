@@ -1,6 +1,6 @@
 ---
 name: runrelay
-description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse from pinned requirements or uv.lock, or build Go and Rust projects with offline vendor bundles, coordinate shared GPUs or ports, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json.
+description: Use RunRelay to verify local code on a remote Linux host over SSH. Use when a user asks to run a project task on a server, GPU or server-side dataset through RunRelay, install a Python wheelhouse from pinned requirements or uv.lock, or build Go and Rust projects with offline vendor bundles, coordinate shared GPUs or ports, resume a run ID, inspect uploaded sources, retrieve selected artifacts, compare two benchmark runs, or diagnose a failed remote build, test or benchmark in a project with runrelay.json or .runrelay.json.
 ---
 
 # RunRelay
@@ -10,7 +10,7 @@ Use the client's shell in the Git project the user wants to test. RunRelay uploa
 ## Select the task and target
 
 1. Run `runrelay --version`. If the CLI is missing from PATH, check `~/.local/bin/runrelay` or the user's configured installation directory.
-2. Read the project's `runrelay.json` (or the configuration the user selected). Match the request to an actual key in `tasks`. Inspect its command, working directory, target and include paths. If the request already contains a run ID, go directly to **Resume or diagnose**.
+2. Read the configuration selected with `--config`, or read `runrelay.json` in the current directory. If neither an explicit path nor `runrelay.json` is present, read `.runrelay.json` in the same directory. Match the request to an actual key in `tasks`. Inspect its command, working directory, target and include paths. If the request already contains a run ID, go directly to **Resume or diagnose**.
 3. If setup is part of the request and the project has no configuration, use its existing entry point. For example, given target `lab` and project script `scripts/check.sh`, use `runrelay init --target lab --name check --script scripts/check.sh --include src/`. Choose includes for the actual project. A new target needs the intended SSH alias, e.g. `runrelay add-target lab --host build-box`. Obtain the target from project or user context.
 4. Before upload, run `runrelay files` and check that it includes the edited code, scripts and test inputs intended for that target. Use `runrelay doctor` for first use, configuration changes or transport problems. Keep any global options before the subcommand, e.g. `runrelay --config service/runrelay.json --target lab doctor`. Reuse the same config, target and remote root for every command concerning that run.
 
