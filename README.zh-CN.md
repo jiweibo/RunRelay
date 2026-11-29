@@ -51,13 +51,19 @@ sudo apt-get install openssh-server bash rsync coreutils findutils util-linux
 
 ## 安装
 
-在**客户端**运行以下命令。公开仓库支持匿名安装；再次执行同一条命令即可更新。
+在**客户端**运行以下命令。公开仓库支持匿名安装。低于 `v0.1.013` 的版本也可通过重新执行安装命令来升级。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jiweibo/RunRelay/main/install.sh | sh
 ```
 
 默认安装到 `~/.local/bin/runrelay`。如果该目录还没有加入 PATH，按安装器提示执行 `export PATH="$HOME/.local/bin:$PATH"`，再运行 `runrelay --version`。安装器会校验下载内容，试运行版本命令，再原子替换旧程序。可在安装前导出 `RUNRELAY_INSTALL_DIR` 修改目的目录，或导出 `RUNRELAY_REF` 指定 CLI 的提交 SHA 或分支，默认取 `main`。离线客户端可从源码目录执行 `mkdir -p "$HOME/.local/bin" && install -m 755 runrelay "$HOME/.local/bin/runrelay"`。
+
+### 更新 CLI
+
+从 `v0.1.013` 起，在客户端运行 `runrelay update` 即可更新。要指定 GitHub 分支、标签或提交，使用 `runrelay update --ref REF`。省略 `--ref` 时，优先使用环境变量 `RUNRELAY_REF`，否则使用 `main`。需要认证时，更新命令与安装器一样支持 `GH_TOKEN` 或 `GITHUB_TOKEN`。
+
+更新命令会替换当前调用的可执行文件并保留其权限。下载内容通过校验且新程序的 `--version` 检查通过后才会原子替换。文件内容相同时会跳过替换。项目配置和目标配置独立于 CLI 更新。
 
 ## 快速开始
 
