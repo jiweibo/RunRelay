@@ -51,7 +51,7 @@ Both ends need rsync with `--from0` and `--copy-dest`. Once you have installed t
 
 ## Installation
 
-Run this on the **client**. The public installer works without a GitHub account. Run it again to update.
+Run this on the **client**. The public installer works without a GitHub account. You can also use it to upgrade versions older than `v0.1.013`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jiweibo/RunRelay/main/install.sh | sh
@@ -60,6 +60,12 @@ curl -fsSL https://raw.githubusercontent.com/jiweibo/RunRelay/main/install.sh | 
 The default destination is `~/.local/bin/runrelay`. If needed, add it to your shell's search path with `export PATH="$HOME/.local/bin:$PATH"` and check `runrelay --version`. The installer verifies the download and runs the version command before atomically replacing the executable.
 
 To choose another directory, export `RUNRELAY_INSTALL_DIR` before installation. To pin the CLI to a commit SHA or select a branch, export `RUNRELAY_REF` (default `main`). On an offline client with a copy of the source, run `mkdir -p "$HOME/.local/bin" && install -m 755 runrelay "$HOME/.local/bin/runrelay"` from the source directory.
+
+### Update the CLI
+
+From `v0.1.013` onward, run `runrelay update` on the client. To install the CLI from a specific GitHub branch, tag, or commit, use `runrelay update --ref REF`. The ref defaults to `RUNRELAY_REF` if set, or `main` otherwise. For authenticated downloads the updater uses `GH_TOKEN` or `GITHUB_TOKEN`, like the installer.
+
+The updater replaces the executable you invoked and preserves its permissions. It verifies the download and runs the candidate's `--version` before replacing the file atomically. An identical download leaves the executable in place. Project and target configuration are independent of the CLI update.
 
 ## Quick start
 

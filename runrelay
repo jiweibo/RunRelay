@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """RunRelay runs project tasks on a Linux host over SSH and brings diagnostics back."""
 import argparse
+import base64
 import datetime
 import fcntl
 import hashlib
@@ -22,13 +23,55 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 
-VERSION = "v0.1.012"
+VERSION = "v0.1.013"
 DEFAULT_PROJECT_CONFIG = "runrelay.json"
 FALLBACK_PROJECT_CONFIG = ".runrelay.json"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
+
+
+def update_cli(ref, destination):
+    ref = ref or os.environ.get("RUNRELAY_REF") or "main"
+    endpoint = "https://api.github.com/repos/jiweibo/RunRelay/contents/runrelay?" + urlencode({"ref": ref})
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "RunRelay-updater"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        with urlopen(Request(endpoint, headers=headers), timeout=30) as response:
+            blob = json.load(response)
+    except HTTPError as error:
+        raise ValueError(f"GitHub returned HTTP {error.code} for ref {ref!r}. Check the ref and repository access.") from error
+
+    if blob.get("encoding") != "base64" or blob.get("path") != "runrelay":
+        raise ValueError("GitHub returned an unexpected file response")
+    data = base64.b64decode("".join(blob["content"].split()), validate=True)
+    digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+    if len(data) != blob["size"] or digest != blob["sha"]:
+        raise ValueError("The download did not match the GitHub file. Please retry.")
+
+    if data == destination.read_bytes():
+        print(f"RunRelay {VERSION} is already up to date for {ref!r}.")
+        return
+
+    with tempfile.TemporaryDirectory(prefix=".runrelay-update-", dir=destination.parent) as tmp:
+        candidate = Path(tmp) / "runrelay"
+        candidate.write_bytes(data)
+        try:
+            version = subprocess.check_output([sys.executable, str(candidate), "--version"],
+                                              text=True, timeout=30).strip()
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("Downloaded CLI timed out while checking its version") from error
+        if not re.fullmatch(r"v0\.1\.[0-9]{3}", version):
+            raise ValueError("Downloaded CLI returned an unexpected version")
+        candidate.chmod(destination.stat().st_mode & 0o777)
+        os.replace(candidate, destination)
+    print(f"Updated RunRelay to {version} at {destination}")
 
 
 def ssh_argv(host, script):
@@ -2503,6 +2546,8 @@ def main():
     parser.add_argument("--remote-root", dest="root_override", help="override remote storage root for this invocation")
     parser.add_argument("--target", help="override the project target for this invocation")
     subs = parser.add_subparsers(dest="action", required=True)
+    update = subs.add_parser("update", help="update this RunRelay executable from GitHub")
+    update.add_argument("--ref", help="GitHub branch, tag or commit (defaults to RUNRELAY_REF or main)")
     deps = subs.add_parser("deps", help="prepare and install offline Python, Go and Rust dependency bundles")
     actions = deps.add_subparsers(dest="deps_action", required=True)
     probe = actions.add_parser("probe", help="print the remote Linux Python profile as JSON")
@@ -2601,6 +2646,9 @@ def main():
     for name in ("status", "log", "result"):
         subs.add_parser(name).add_argument("run_id")
     args = parser.parse_args()
+    if args.action == "update":
+        update_cli(args.ref, Path(__file__).resolve())
+        return
     if getattr(args, "timeout", None) is not None and args.timeout <= 0:
         parser.error("--timeout must be a positive number of seconds")
     if args.action == "experiment" and args.rounds < 1:
