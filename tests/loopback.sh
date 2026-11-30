@@ -136,7 +136,9 @@ ln -s removed scripts/link
 printf '#!/bin/sh\n' >scripts/executable
 cat > runrelay.json <<'JSON'
 {
-  "target": "lab",
+  "host": "loopback",
+  "remote_root": "~/team's relay work",
+  "env": {"OVERRIDE": "project", "PRIVATE": "hidden-marker"},
   "project": "ci",
   "include": ["scripts/"],
   "inspect_env": ["PROFILE_NAME", "ABSENT_RUNRELAY_VAR", "OVERRIDE"],
@@ -147,7 +149,6 @@ cat > runrelay.json <<'JSON'
   }
 }
 JSON
-"$cli" add-target lab --host loopback --remote-root "~/team's relay work" --env OVERRIDE=target --env PRIVATE=hidden-marker
 "$cli" doctor
 test "$("$cli" history --json)" = '[]'
 rid=$("$cli" start ok)
@@ -441,7 +442,7 @@ chmod 700 "$fixture/offline-python"
 (
     cd "$fixture/wheel-demo"
     # Saved probe works without a project or an SSH connection.
-    "$cli" deps prepare --target-info linux.json --lock requirements.lock --wheel-dir available --output bundle >id
+    "$cli" deps prepare --profile linux.json --lock requirements.lock --wheel-dir available --output bundle >id
 )
 wheel_opts=(deps install "$fixture/wheel-demo/bundle" --sha256 "$(cat "$fixture/wheel-demo/id")"
             --python "$fixture/offline-python" --json)
@@ -470,17 +471,16 @@ r = json.load(open(sys.argv[1]))
 assert not r["reused"] and r["uploaded_bytes"] == 0 and r["venv"] != sys.argv[2]
 PY
 # Ordinary RunRelay task uses the managed environment, including a generated entry point.
-"$cli" add-target wheel-lab --host loopback --venv "$wenv"
-python3 - <<'PY'
-import json
+python3 - "$wenv" <<'PY'
+import json, sys
 from pathlib import Path
 cfg = Path("runrelay.json")
 data = json.loads(cfg.read_bytes())
-data["tasks"]["wheel-test"] = "python -c 'import rr_app, rr_core' && rr-wheel-smoke"
+data["tasks"]["wheel-test"] = {"venv": sys.argv[1], "command": "python -c 'import rr_app, rr_core' && rr-wheel-smoke"}
 cfg.write_text(json.dumps(data))
 PY
-wheel_rid=$("$cli" --target wheel-lab run wheel-test --timeout 30)
-"$cli" --target wheel-lab log "$wheel_rid" | grep -Fx 'wheelhouse OK'
+wheel_rid=$("$cli" run wheel-test --timeout 30)
+"$cli" log "$wheel_rid" | grep -Fx 'wheelhouse OK'
 # The office-side index is stopped before the offline bundle goes over SSH.
 uv_demo="$fixture/uv-demo"
 python3 "$(dirname "$cli")/tests/test_uv.py" --http-fixture "$uv_demo" "$fixture/wheel-demo/linux.json"

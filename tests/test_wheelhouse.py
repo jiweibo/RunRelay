@@ -48,7 +48,7 @@ def fixture(root):
 
 
 class CrossPlatformPrepareTests(unittest.TestCase):
-    def test_saved_linux_profile_selects_target_wheel(self):
+    def test_saved_linux_profile_selects_compatible_wheel(self):
         from pip._vendor.packaging.markers import default_environment
 
         arm = "cp311-cp311-manylinux_2_17_aarch64"
@@ -66,13 +66,15 @@ class CrossPlatformPrepareTests(unittest.TestCase):
             (root / "profile.json").write_text(json.dumps(profile))
             (root / "requirements.lock").write_text("rr-native==1.0 ; platform_machine == 'aarch64'\n")
             result = subprocess.run([sys.executable, str(ROOT / "runrelay"), "deps", "prepare",
-                                     "--target-info", "profile.json", "--lock", "requirements.lock",
+                                     "--profile", "profile.json", "--lock", "requirements.lock",
                                      "--wheel-dir", "wheels", "--output", "bundle"], cwd=root, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
+            manifest = json.loads((root / "bundle/manifest.json").read_text())
+            self.assertEqual(manifest["python_profile"], profile)
             self.assertEqual([p.name for p in (root / "bundle/wheels").iterdir()], [f"rr_native-1.0-{arm}.whl"])
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "uses a Linux target profile")
+@unittest.skipUnless(sys.platform.startswith("linux"), "uses a Linux Python profile")
 class WheelhouseTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -100,14 +102,14 @@ class WheelhouseTests(unittest.TestCase):
         self.assertEqual(parse("foo[bar]==1.2 \\\n  --hash=sha256:" + h + " # comment\n")["foo"],
                          ("foo[bar]==1.2", "1.2", [h]))
 
-    def test_lock_markers_are_selected_for_probed_target(self):
+    def test_lock_markers_are_selected_for_probed_profile(self):
         self.lock.write_text("rr-app==1.0\nrr-core==1.0 ; sys_platform == 'linux'\n"
                              "rr-core==2.0 ; sys_platform == 'darwin'\n")
         self.prepare()
         wheels = sorted(p.name for p in (self.dest / "wheels").iterdir())
         self.assertEqual(wheels, ["rr_app-1.0-py3-none-any.whl", "rr_core-1.0-py3-none-any.whl"])
 
-    def test_target_compatibility_and_lock_binding(self):
+    def test_profile_compatibility_and_lock_binding(self):
         bundle_id = self.prepare()
         meta = json.loads((self.dest / "manifest.json").read_bytes())
         self.assertEqual(bundle_id, rr["bundle_digest"](meta))
@@ -131,7 +133,7 @@ class WheelhouseTests(unittest.TestCase):
             self.prepare()
         self.assertFalse(self.dest.exists())
 
-    def test_nested_extras_follow_target_markers(self):
+    def test_nested_extras_follow_profile_markers(self):
         make_wheel(self.wheels, "rr-app", ["rr-core[plugin]"])
         make_wheel(self.wheels, "rr-core", ['missing; extra == "plugin"'], extras=["plugin"])
         with self.assertRaisesRegex(ValueError, "missing"):

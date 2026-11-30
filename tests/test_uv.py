@@ -14,7 +14,7 @@ import unittest
 from test_wheelhouse import ROOT, make_wheel, rr
 
 
-def target_profile():
+def linux_python_profile():
     from pip._vendor.packaging.markers import default_environment
 
     markers = dict(default_environment(), os_name="posix", sys_platform="linux", platform_system="Linux",
@@ -33,9 +33,9 @@ class UvProjectTests(unittest.TestCase):
         self.project = self.root / "project"
         self.project.mkdir()
         self.wheels = self.project / "wheels"
-        self.profile = target_profile()
-        self.target = self.root / "target.json"
-        self.target.write_text(json.dumps(self.profile))
+        self.profile = linux_python_profile()
+        self.profile_path = self.root / "profile.json"
+        self.profile_path.write_text(json.dumps(self.profile))
         self.env = dict(os.environ, UV_CACHE_DIR=str(self.root / "uv-cache"),
                         XDG_CACHE_HOME=str(self.root / "cache"), UV_PYTHON_DOWNLOADS="never")
         for name in ("runtime", "linux-only", "mac-only", "dev-pkg", "docs-pkg", "speed-pkg"):
@@ -60,7 +60,7 @@ find-links = ["wheels"]
 
     def prepare(self, output, *args, fail=False):
         dest = self.root / output
-        r = subprocess.run([sys.executable, str(ROOT / "runrelay"), "deps", "prepare", "--target-info", str(self.target),
+        r = subprocess.run([sys.executable, str(ROOT / "runrelay"), "deps", "prepare", "--profile", str(self.profile_path),
                             "--output", str(dest), "--offline", *args], cwd=self.project, env=self.env, capture_output=True)
         if fail:
             self.assertNotEqual(r.returncode, 0)
@@ -99,7 +99,7 @@ find-links = ["wheels"]
         self.prepare("frozen", "--frozen", "--no-dev")
         self.assertEqual(self.lock.read_bytes(), original)
         self.profile.update(python="3.7.0")
-        self.target.write_text(json.dumps(self.profile))
+        self.profile_path.write_text(json.dumps(self.profile))
         self.assertIn("requires Python", self.prepare("incompatible", "--frozen", fail=True))
 
     def test_external_wheel_dir_must_match_exported_hash(self):
@@ -109,7 +109,7 @@ find-links = ["wheels"]
             out.write(b"tampered")
         self.assertIn("does not match its lock", self.prepare("bad-result", "--wheel-dir", str(bad), fail=True))
 
-    def test_no_dependencies_and_target_marker_changes(self):
+    def test_no_dependencies_and_environment_marker_changes(self):
         self.pyproject.write_text('[project]\nname="empty"\nversion="1.0"\nrequires-python=">=3.8"\ndependencies=[]\n')
         subprocess.run(["uv", "lock", "--offline"], cwd=self.project, env=self.env, check=True, capture_output=True)
         meta = self.prepare("empty")
@@ -118,7 +118,7 @@ find-links = ["wheels"]
         info = dict(requires_python=">=3.8", markers=["python_full_version < '3.12.2'"])
         other = dict(self.profile, python="3.12.2", markers=dict(self.profile["markers"], python_full_version="3.12.2"))
         with self.assertRaisesRegex(ValueError, "marker changed"):
-            rr["check_uv_target"](info, self.profile, other)
+            rr["check_uv_profile"](info, self.profile, other)
 
     def test_locked_platform_and_unsupported_sources(self):
         intel = "uv_platform-1.0-cp312-cp312-manylinux_2_17_x86_64.whl"
@@ -148,7 +148,7 @@ def http_fixture(root, profile):
     project = root / "project"
     project.mkdir()
     def prepare(dest, *args, check=True):
-        return subprocess.run([sys.executable, str(ROOT / "runrelay"), "deps", "prepare", "--target-info", str(profile),
+        return subprocess.run([sys.executable, str(ROOT / "runrelay"), "deps", "prepare", "--profile", str(profile),
                                "--output", str(root/dest), *args], cwd=project, env=env, text=True,
                               stdout=subprocess.PIPE, check=check)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:

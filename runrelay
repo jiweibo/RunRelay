@@ -33,6 +33,8 @@ DEFAULT_PROJECT_CONFIG = "runrelay.json"
 FALLBACK_PROJECT_CONFIG = ".runrelay.json"
 DEFAULT_REMOTE_ROOT = "~/.runrelay"
 DEFAULT_HISTORY_RETENTION = "1h"
+NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+ENV_NAME_PATTERN = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 
 
 def update_cli(ref, destination):
@@ -99,14 +101,9 @@ def manifest(root, includes):
 
 
 def safe_name(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
+    if not isinstance(value, str) or not NAME_PATTERN.fullmatch(value):
         raise ValueError(f"Invalid name (expected letters, digits, dots, underscores or hyphens): {value!r}")
     return value
-
-
-def target_path(name):
-    directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return directory / "runrelay" / "targets" / (safe_name(name) + ".json")
 
 
 def read_project_config(config):
@@ -195,7 +192,7 @@ def bash_command(script, *args):
 
 
 def create_file(path, content):
-    # Link a completed file into place atomically, without replacing existing work.
+    # Link a completed file into place atomically without replacing existing work.
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp_path = Path(tmp.name)
@@ -217,12 +214,12 @@ def env_exports(env, venv):
         raise ValueError("env must be a JSON object")
     lines = []
     for key, value in env.items():
-        if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", key)
+        if (not ENV_NAME_PATTERN.fullmatch(key)
                 or not isinstance(value, str) or "\0" in value):
             raise ValueError(f"Invalid environment variable: {key!r}")
         lines.append(f"export {key}={shlex.quote(value)}")
-    if venv:
-        if not isinstance(venv, str) or not venv.startswith("/"):
+    if venv is not None:
+        if not isinstance(venv, str) or not venv.startswith("/") or "\0" in venv:
             raise ValueError("venv must be an absolute Linux path")
         lines.extend([f"export VIRTUAL_ENV={shlex.quote(venv)}",
                       'export PATH="$VIRTUAL_ENV/bin:$PATH"'])
@@ -270,6 +267,17 @@ def task_resources(spec):
     return {"resources": names, "resource_wait": wait} if names else {}
 
 
+def task_remote_cwd(spec):
+    if not isinstance(spec, dict) or "remote_cwd" not in spec:
+        return None
+    path = spec["remote_cwd"]
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        raise ValueError("remote_cwd must be an absolute Linux path")
+    if "cwd" in spec:
+        raise ValueError("cwd and remote_cwd cannot be combined")
+    return path
+
+
 def task_command(tasks, name, files, exports, env_keys=()):
     if not isinstance(tasks, dict) or name not in tasks:
         raise ValueError(f"Unknown task: {name}")
@@ -278,7 +286,7 @@ def task_command(tasks, name, files, exports, env_keys=()):
         spec = {"command": spec}
     if not isinstance(spec, dict):
         raise ValueError(f"Task {name}: expected a shell command or task object")
-    unknown = spec.keys() - {"command", "cwd", "env", "deps", "resources", "resource_wait"}
+    unknown = spec.keys() - {"command", "cwd", "remote_cwd", "env", "venv", "deps", "resources", "resource_wait"}
     if unknown:
         raise ValueError(f"Task {name}: unknown fields: {', '.join(sorted(unknown))}")
     task_resources(spec)
@@ -291,6 +299,7 @@ def task_command(tasks, name, files, exports, env_keys=()):
         command = "command -- " + shlex.join(command)
     if not isinstance(command, str) or not command.strip() or "\0" in command:
         raise ValueError(f"Task {name}: expected a nonempty command")
+    remote_cwd = task_remote_cwd(spec)
     cwd = spec.get("cwd", ".")
     if not isinstance(cwd, str) or not cwd or "\0" in cwd:
         raise ValueError(f"Task {name}: invalid cwd")
@@ -309,7 +318,9 @@ def task_command(tasks, name, files, exports, env_keys=()):
                    f"command -p mv -- {dest}/environment.tmp {dest}/environment.bin || exit 125")
         if not setup:
             lines.append(capture)
-    if directory != Path("."):
+    if remote_cwd is not None:
+        lines.append("cd -- " + shlex.quote(remote_cwd) + " || exit 125")
+    elif directory != Path("."):
         prefix = os.fsencode(directory.as_posix() + "/")
         if not any(entry.startswith(prefix) for entry in files.split(b"\0")):
             raise ValueError(f"Task {name}: no uploaded files in cwd {cwd!r}; check include")
@@ -324,34 +335,43 @@ def init_project(args, path):
     if path.exists():
         raise ValueError(f"Configuration already exists: {path}")
     root = path.parent
-    subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
-                   stdout=subprocess.DEVNULL, check=True)
-    target = safe_name(args.target)
+    if args.remote_cwd is None:
+        subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
+                       stdout=subprocess.DEVNULL, check=True)
+    elif args.script is not None or args.include:
+        raise ValueError("init --remote-cwd requires --command and does not take --script or --include")
+    host = safe_name(args.host)
     project = safe_name(args.project or root.name)
     includes = list(args.include)
     name = safe_name(args.name)
     command = args.command
+    cwd = args.cwd if args.cwd is not None else "."
     if args.script is not None:
         script = (root / args.script).resolve()
         rel = script.relative_to(root).as_posix()
         if not script.is_file():
             raise ValueError(f"Script not found: {script}")
         includes.append(":(literal)" + rel)
-        command = ["bash", "--", os.path.relpath(script, root / args.cwd)]
-    if not includes:
+        command = ["bash", "--", os.path.relpath(script, root / cwd)]
+    if not includes and args.remote_cwd is None:
         raise ValueError("init --command requires --include for the files to upload")
-    files = manifest(root, includes)
+    files = manifest(root, includes) if includes else b""
     if args.script is not None and os.fsencode(rel) not in files.split(b"\0"):
         raise ValueError(f"Script is outside the Git manifest: {rel}")
-    tasks = {name: {"command": command, "cwd": args.cwd,
-                    "env": dict(item.split("=", 1) for item in args.env)}}
+    directory = {"remote_cwd": args.remote_cwd} if args.remote_cwd is not None else {"cwd": cwd}
+    tasks = {name: {"command": command, **directory, "env": dict(item.split("=", 1) for item in args.env)}}
     if args.resource:
         tasks[name]["resources"] = args.resource
     if args.resource_wait is not None:
         tasks[name]["resource_wait"] = args.resource_wait
-    task_command(tasks, name, files, [])
-    write_config(path, {"project": project, "target": target,
-                        "include": includes, "tasks": tasks, **storage_options(args)})
+    task_command(tasks, name, files, env_exports({}, args.venv))
+    settings = storage_options(args)
+    if args.venv is not None:
+        settings["venv"] = args.venv
+    if args.resource_dir is not None:
+        settings["resource_dir"] = shared_resource_dir(args.resource_dir)
+    upload = {"include": includes} if includes else {}
+    write_config(path, {"project": project, "host": host, **upload, **settings, "tasks": tasks})
 
 
 # Fields after the last ") " in /proc/PID/stat start at field 3 (state).
@@ -1080,8 +1100,10 @@ printf '%s\n' "$receipt" >"$stage/receipt.json"
 printf '%s\n' "$metadata" >"$stage/metadata.json"
 printf '%s\n' "$key" >"$stage/request-id"
 mv -T -- "$stage" "$rid"
-printf '%s\n' "$rid" >"$rid/latest.tmp"
-mv -- "$rid/latest.tmp" latest
+if [[ -s $rid/entries.bin ]]; then
+    printf '%s\n' "$rid" >"$rid/latest.tmp"
+    mv -- "$rid/latest.tmp" latest
+fi
 start_worker
 printf 'STARTED %s\n' "$rid"
 '''
@@ -1152,14 +1174,15 @@ def submit(project, task_name, key, load_input, id_output, experiment=None):
                 raise ValueError("Unexpected remote upload response")
             if source is None:
                 source = load_input()
-            stage = f".requests/{key}/{fields[2]}/src/"
-            basis = fields[3]
-            extra = ["--copy-dest=../../../../" + basis + "/src"] if valid_id(basis) else []
-            remote_rsync = f"cd {shlex.quote(project.directory)} && exec rsync"
-            with submission_step(f"Source upload; retry with --request-id {key}", project.host, rid):
-                subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *extra, "--rsync-path", remote_rsync,
-                                "-e", "ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=15 -oServerAliveCountMax=3",
-                                "./", f"{project.host}:{stage}"], cwd=source.root, input=source.files, check=True)
+            if source.files:
+                stage = f".requests/{key}/{fields[2]}/src/"
+                basis = fields[3]
+                extra = ["--copy-dest=../../../../" + basis + "/src"] if valid_id(basis) else []
+                remote_rsync = f"cd {shlex.quote(project.directory)} && exec rsync"
+                with submission_step(f"Source upload; retry with --request-id {key}", project.host, rid):
+                    subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *extra, "--rsync-path", remote_rsync,
+                                    "-e", "ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=15 -oServerAliveCountMax=3",
+                                    "./", f"{project.host}:{stage}"], cwd=source.root, input=source.files, check=True)
             metadata = {**record, "run_id": rid, "submitted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                         "client_version": VERSION, "history_retention_seconds": project.retention}
             setup, allocation = resource_wrapper(project, rid, task_name, key, source.receipt)
@@ -1185,7 +1208,7 @@ def read_state(host, run, timeout=None):
 def wait_for_task(project, rid, output, timeout):
     deadline = time.monotonic() + timeout if timeout else None
     interval = 1
-    timeout_message = f"Wait timed out; resume with wait {rid} on the same target."
+    timeout_message = f"Wait timed out; resume with wait {rid} with the same host, project and remote root."
     while True:
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
@@ -1195,7 +1218,7 @@ def wait_for_task(project, rid, output, timeout):
         except subprocess.TimeoutExpired as error:
             raise ValueError(timeout_message) from error
         except (OSError, subprocess.CalledProcessError) as error:
-            raise ValueError(f"Cannot read remote status from {project.host}. Resume with wait {rid} on the same target.") from error
+            raise ValueError(f"Cannot read remote status from {project.host}. Resume with wait {rid} with the same host, project and remote root.") from error
         if state not in ("running", "waiting_resources"):
             break
         delay = interval if deadline is None else min(interval, max(0, deadline - time.monotonic()))
@@ -1220,28 +1243,26 @@ def wait_for_task(project, rid, output, timeout):
                 if tail:
                     print("\n".join(tail), file=sys.stderr)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            print(f"Diagnostic download failed: {error}. Retry fetch {rid} on the same target.", file=sys.stderr)
+            print(f"Diagnostic download failed: {error}. Retry fetch {rid} with the same host, project and remote root.", file=sys.stderr)
     return code
 
 
-def check_remote_capabilities(project, exports, venv, needs_resources=False):
+def check_remote_capabilities(project, venvs, needs_resources=False, *, upload=True, remote_dirs=()):
     host = project.host
-    for tool in ("ssh", "rsync"):
+    for tool in (("ssh", "rsync") if upload else ("ssh",)):
         if not shutil.which(tool):
             raise ValueError(f"Install {tool} locally and make it available on PATH.")
     # Exercise the same file-list and snapshot options with no input or writes.
     probe = ["rsync", "-azcn", "--from0", "--files-from=-", "--copy-dest=.", "./", "./"]
-    if subprocess.run(probe, stdin=subprocess.DEVNULL).returncode:
+    if upload and subprocess.run(probe, stdin=subprocess.DEVNULL).returncode:
         raise ValueError("Local rsync failed the --from0/--copy-dest dry run. "
                          "Install a compatible rsync and put it first on PATH.")
     # SSH runs transfer, runner and log retrieval tools in the login environment.
-    # The target's env/venv applies only inside the task process.
+    remote_tools = "bash nohup stat dd find sha256sum flock" + (" rsync" if upload else "")
     checks = [
         "set -e",
-        'for t in bash rsync nohup stat dd find sha256sum flock; do command -v "$t" >/dev/null || '
+        f'for t in {remote_tools}; do command -v "$t" >/dev/null || '
         '{ echo "Install remote $t on the SSH login PATH." >&2; exit 1; }; done',
-        shlex.join(probe) + ' </dev/null || { echo "Remote rsync failed the --from0/--copy-dest dry run. '
-        'Install a compatible rsync on the SSH login PATH." >&2; exit 1; }',
         'test "$(stat -c %s -- /dev/null)" = 0 || { echo "Remote diagnostics need GNU stat -c %s. '
         'Install GNU coreutils on the SSH login PATH." >&2; exit 1; }',
         'test "$(printf abc | dd bs=65536 iflag=skip_bytes,count_bytes skip=1 count=1 status=none)" = b || '
@@ -1252,6 +1273,10 @@ def check_remote_capabilities(project, exports, venv, needs_resources=False):
         'test -r /proc/sys/kernel/random/boot_id && test -r /proc/$$/stat || '
         '{ echo "Remote runner tracking needs Linux procfs. Check read access to boot_id and process stat." >&2; exit 1; }',
     ]
+    if upload:
+        checks.append(shlex.join(probe) + ' </dev/null || { echo "Remote rsync failed the --from0/--copy-dest dry run. '
+                      'Install a compatible rsync on the SSH login PATH." >&2; exit 1; }')
+    checks.extend(bash_command('cd -- "$1"', path) for path in remote_dirs)
     # Probe the storage path before applying task-specific environment variables.
     checks.append(bash_command(r'''
 set -eu
@@ -1278,9 +1303,8 @@ else
 fi
 """
         checks.append(bash_command(probe_locks, project.resource_dir or ""))
-    if venv:
-        checks.extend([*exports, 'test -x "$VIRTUAL_ENV/bin/python" || '
-                       '{ echo "Invalid venv: $VIRTUAL_ENV" >&2; exit 1; }'])
+    checks.extend(bash_command('test -x "$1/bin/python" || { echo "Invalid venv: $1" >&2; exit 1; }', venv)
+                  for venv in venvs)
     try:
         ssh(host, "\n".join(checks))
     except subprocess.CalledProcessError as error:
@@ -1320,14 +1344,19 @@ def receipt_settings(cfg):
     return {"schema_version": 1, "env_keys": sorted(keys), "metric_rules": metric_rules(cfg)}
 
 
-def run_receipt(settings, root, spec, target_name, host, venv):
-    # HEAD describes the checkout. The inventory independently identifies uploaded bytes.
-    head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root,
-                          stdout=subprocess.PIPE, check=False, text=True)
+def run_receipt(settings, root, spec, host, venv):
     if isinstance(spec, str):
         spec = {"command": spec}
-    receipt = {**settings, "git_commit": head.stdout.strip() or None, "command": spec["command"],
-               "cwd": str(PurePosixPath(spec.get("cwd", "."))), "target": target_name, "host": host, "venv": venv}
+    receipt = {**settings, "git_commit": None, "command": spec["command"],
+               "cwd": str(PurePosixPath(spec.get("cwd", "."))), "host": host, "venv": venv}
+    remote_cwd = task_remote_cwd(spec)
+    if remote_cwd is not None:
+        receipt.update(cwd=remote_cwd, remote_cwd=remote_cwd)
+    else:
+        # HEAD describes the checkout. The inventory independently identifies uploaded bytes.
+        head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root,
+                              stdout=subprocess.PIPE, check=False, text=True)
+        receipt["git_commit"] = head.stdout.strip() or None
     receipt.update(task_resources(spec))
     if spec.get("deps"):
         receipt["deps"] = spec["deps"]
@@ -1335,7 +1364,7 @@ def run_receipt(settings, root, spec, target_name, host, venv):
 
 
 # Transfer the fixed receipt files and metrics up to one MiB.
-# Byte counts preserve arbitrary Linux filenames, link targets and env values.
+# Byte counts preserve arbitrary Linux filenames, symlink destinations and env values.
 READ_RECEIPT = REMOTE_STATE + r"""
 set -eu
 cd -- "$1"
@@ -1390,11 +1419,11 @@ def file_inventory(hashes, entries):
             raise ValueError("Invalid snapshot hash record")
         digests[match[2]] = match[1].decode("ascii")
     files = {}
-    for kind, mode, path, target in nul_fields(entries, 4):
+    for kind, mode, path, link_destination in nul_fields(entries, 4):
         if kind == b"f" and path in digests:
             digest = digests.pop(path)
         elif kind == b"l":
-            digest = hashlib.sha256(target).hexdigest()
+            digest = hashlib.sha256(link_destination).hexdigest()
         else:
             raise ValueError("Inconsistent snapshot inventory")
         files[os.fsdecode(path)] = {"type": "file" if kind == b"f" else "symlink",
@@ -1451,7 +1480,7 @@ def inspect_run(project, rid):
                 raise ValueError("Incomplete environment receipt")
             environment = {key: os.fsdecode(value) if flag else None
                            for key, (flag, value) in zip(keys, values)}
-        snapshot.update(files=files, snapshot_sha256=snapshot_digest(files),
+        snapshot.update(files=files, snapshot_sha256=None if "remote_cwd" in snapshot else snapshot_digest(files),
                         environment=environment, inspect_env=keys)
     try:
         metrics, conditions, error = parse_metrics(receipt_block(stream))
@@ -1495,8 +1524,11 @@ def compare_runs(base, candidate):
     if a is None or b is None:
         reasons.append("A run has no pre-launch receipt")
     else:
-        files = file_changes(a["files"], b["files"])
-        for key in ("git_commit", "command", "cwd", "target", "host", "venv",
+        if "remote_cwd" in a or "remote_cwd" in b:
+            reasons.append("An existing remote directory has no source snapshot")
+        else:
+            files = file_changes(a["files"], b["files"])
+        for key in ("git_commit", "command", "cwd", "host", "venv",
                     "inspect_env", "environment", "metric_rules"):
             if a[key] != b[key]:
                 changes[key] = {"baseline": a[key], "candidate": b[key]}
@@ -1558,7 +1590,7 @@ def display_inspection(run):
     if receipt is None:
         print("Pre-launch receipt unavailable for this run.")
     else:
-        for key in ("git_commit", "target", "venv", "cwd", "command", "environment", "snapshot_sha256"):
+        for key in ("git_commit", "host", "venv", "cwd", "command", "environment", "snapshot_sha256"):
             print(f"{key}: {json.dumps(receipt[key])}")
         if receipt.get("resources"):
             print(f"Resources: {', '.join(receipt['resources'])} (wait {receipt['resource_wait']}s)")
@@ -1597,20 +1629,28 @@ def project_files(cfg, root):
     return manifest(root, includes)
 
 
-def load_task(cfg, root, target, name, project, task):
-    files = project_files(cfg, root)
+def task_venv(cfg, spec):
+    return spec.get("venv", cfg.get("venv")) if isinstance(spec, dict) else cfg.get("venv")
+
+
+def load_task(cfg, root, project, task):
+    tasks = cfg.get("tasks")
+    if not isinstance(tasks, dict) or task not in tasks:
+        raise ValueError(f"Unknown task: {task}")
+    spec = tasks[task]
+    files = b"" if task_remote_cwd(spec) is not None else project_files(cfg, root)
     settings = receipt_settings(cfg)
-    venv = target.get("venv")
-    exports = env_exports(target.get("env", {}), venv)
-    command = task_command(cfg["tasks"], task, files, exports, settings["env_keys"])
-    receipt = run_receipt(settings, root, cfg["tasks"][task], name, project.host, venv)
+    venv = task_venv(cfg, spec)
+    exports = env_exports(cfg.get("env", {}), venv)
+    command = task_command(tasks, task, files, exports, settings["env_keys"])
+    receipt = run_receipt(settings, root, spec, project.host, venv)
     if receipt.get("resources") and project.resource_dir:
         receipt["resource_dir"] = project.resource_dir
     return TaskInput(root, files, command, receipt)
 
 
 def freeze_source(source, directory):
-    """Copy the selected working-tree files once, including literal symlink targets."""
+    """Copy the selected working-tree files once, preserving symlink destinations."""
     directory.mkdir()
     files = {}
     for raw in source.files[:-1].split(b"\0"):
@@ -1620,9 +1660,9 @@ def freeze_source(source, directory):
         dest.parent.resolve().relative_to(directory)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if src.is_symlink():
-            target = os.readlink(src)
-            dest.symlink_to(target)
-            digest = hashlib.sha256(os.fsencode(target))
+            link_destination = os.readlink(src)
+            dest.symlink_to(link_destination)
+            digest = hashlib.sha256(os.fsencode(link_destination))
             kind = "symlink"
         else:
             digest = hashlib.sha256()
@@ -1715,7 +1755,10 @@ def summarize_rounds(experiment_id, count, rounds):
             "metrics": metrics, "reasons": reasons, "verdict": verdict}
 
 
-def run_experiment(args, cfg, root, target, target_name, project):
+def run_experiment(args, cfg, root, project):
+    tasks = cfg.get("tasks")
+    if isinstance(tasks, dict) and task_remote_cwd(tasks.get(args.task)) is not None:
+        raise ValueError("experiment requires local snapshots for its baseline and candidate")
     key = new_id() if args.experiment_id is None else args.experiment_id
     intent = state_path(project, "experiments", key)
     print(f"Experiment {key}; resume with --experiment-id {key}", file=sys.stderr)
@@ -1724,7 +1767,7 @@ def run_experiment(args, cfg, root, target, target_name, project):
     rounds = []
     with tempfile.TemporaryDirectory(prefix="runrelay-experiment-") as tmp:
         for arm, path in (("baseline", args.baseline), ("candidate", args.candidate or root)):
-            source = load_task(cfg, Path(path).resolve(), target, target_name, project, args.task)
+            source = load_task(cfg, Path(path).resolve(), project, args.task)
             arms[arm], digest = freeze_source(source, Path(tmp).resolve() / arm)
             config = json.dumps([source.command, source.receipt], sort_keys=True).encode()
             signatures[arm] = {"snapshot": digest, "settings": hashlib.sha256(config).hexdigest()}
@@ -1769,7 +1812,7 @@ def display_experiment(report):
 
 
 def wheel_pins(text, markers, allow_empty=False):
-    """Read only exact, target-specific pins; never pass pip directives from a lock through."""
+    """Read only exact pins for this Python profile; never pass pip directives from a lock through."""
     from pip._vendor.packaging.requirements import Requirement
     from pip._vendor.packaging.utils import canonicalize_name
     from pip._vendor.packaging.version import Version
@@ -1815,7 +1858,7 @@ def wheel_profile():
     from pip._vendor.packaging.markers import default_environment
 
     if sys.platform != "linux" or sys.implementation.name != "cpython":
-        raise ValueError("Wheelhouse v1 requires a Linux CPython target")
+        raise ValueError("Wheelhouse v1 requires CPython on Linux")
     return {"system": "Linux", "machine": platform.machine(), "implementation": "cp",
             "python": platform.python_version(), "soabi": sysconfig.get_config_var("SOABI"),
             "libc": list(platform.libc_ver()), "markers": default_environment(), "tags": [str(tag) for tag in sys_tags()]}
@@ -1832,12 +1875,12 @@ def check_wheel_bundle(meta, lock, profile):
     expected_format = "runrelay-wheelhouse-v2" if "uv" in meta else "runrelay-wheelhouse-v1"
     if meta["format"] != expected_format or hashlib.sha256(lock.encode()).hexdigest() != meta["lock_sha256"]:
         raise ValueError("Invalid wheelhouse format or lock checksum")
-    expected = meta["target"]
+    expected = meta["python_profile"]
     if "uv" in meta:
-        check_uv_target(meta["uv"], expected, profile)
+        check_uv_profile(meta["uv"], expected, profile)
     for key in ("system", "implementation", "machine", "soabi"):
         if expected[key] != profile[key]:
-            raise ValueError(f"Wheelhouse target mismatch for {key}: {expected[key]} vs {profile[key]}")
+            raise ValueError(f"Wheelhouse Python profile mismatch for {key}: {expected[key]} vs {profile[key]}")
     if expected["python"].split(".")[:2] != profile["python"].split(".")[:2]:
         raise ValueError("Wheelhouse Python major/minor mismatch")
     tags = set(profile["tags"])
@@ -1856,7 +1899,7 @@ def check_wheel_bundle(meta, lock, profile):
         if version != Version(locked) or (hashes and digest not in hashes):
             raise ValueError(f"Wheel does not match its lock: {filename}")
         if not tags.intersection(map(str, supported)):
-            raise ValueError(f"No compatible target tag for {filename}")
+            raise ValueError(f"No compatible wheel tag for {filename}")
         found.add(name)
         hashed.append(f"{pin} --hash=sha256:{digest}")
     if found != pins.keys():
@@ -1865,7 +1908,7 @@ def check_wheel_bundle(meta, lock, profile):
 
 
 def check_wheel_dependencies(directory, manifest, lock, profile):
-    # Resolve markers and extras against the target, including when preparing on macOS.
+    # Resolve markers and extras against the Python profile, including when preparing on macOS.
     from email.parser import BytesParser
     from pip._vendor.packaging.markers import default_environment
     from pip._vendor.packaging.requirements import Requirement
@@ -1876,7 +1919,7 @@ def check_wheel_dependencies(directory, manifest, lock, profile):
 
     markers = profile["markers"]
     if not default_environment().keys() <= markers.keys():
-        raise ValueError("Incomplete target marker environment; run deps probe again")
+        raise ValueError("Incomplete Python profile marker environment; run deps probe again")
     pins = wheel_pins(lock, profile["markers"], allow_empty="uv" in manifest)
     dependencies = {}
     for row in manifest["wheels"]:
@@ -1912,7 +1955,7 @@ def check_wheel_dependencies(directory, manifest, lock, profile):
                 continue
             dep = canonicalize_name(req.name)
             if dep not in pins or not req.specifier.contains(pins[dep][1], prereleases=True):
-                raise ValueError(f"Target lock does not satisfy {name} dependency {req}")
+                raise ValueError(f"The lock does not satisfy {name} dependency {req}")
             pending.extend((dep, requested) for requested in req.extras)
 
 
@@ -2012,7 +2055,7 @@ def wheel_install_worker(root, bundle_id):
             try:
                 venv.EnvBuilder(with_pip=True).create(build)
             except (OSError, subprocess.CalledProcessError) as exc:
-                raise ValueError("Could not create the target venv; check ensurepip and the Python venv package") from exc
+                raise ValueError("Could not create the remote venv; check ensurepip and the Python venv package") from exc
             env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
             env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PYTHONNOUSERSITE="1")
             pip = [str(build / "bin/python"), "-I", "-m", "pip", "--disable-pip-version-check",
@@ -2030,15 +2073,15 @@ def wheel_install_worker(root, bundle_id):
         print(json.dumps(result), flush=True)
 
 
-def wheel_worker_command(target, python, mode, *args):
+def wheel_worker_command(cfg, python, mode, *args):
     functions = [wheel_profile]
     if mode == "install":
-        functions += [bundle_digest, wheel_pins, check_uv_target, check_wheel_bundle, check_wheel_dependencies, hash_stream, wheel_record, wheel_install_worker]
+        functions += [bundle_digest, wheel_pins, check_uv_profile, check_wheel_bundle, check_wheel_dependencies, hash_stream, wheel_record, wheel_install_worker]
     operation = "print(json.dumps(wheel_profile()))" if mode == "probe" else "wheel_install_worker(*sys.argv[1:])"
-    return deps_worker_command(target, python, functions, operation, args)
+    return deps_worker_command(cfg, python, functions, operation, args)
 
 
-def deps_worker_command(target, python, functions, operation, args):
+def deps_worker_command(cfg, python, functions, operation, args):
     import inspect as source
 
     script = "import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile\nfrom pathlib import Path\n"
@@ -2049,14 +2092,14 @@ def deps_worker_command(target, python, functions, operation, args):
                f"    sys.exit('{hint}: ' + str(e))\n"
                "except (ValueError, OSError, EOFError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as e:\n"
                "    sys.exit('deps: ' + str(e))\n")
-    venv = target.get("venv")
-    exports = env_exports(target.get("env", {}), venv)
+    venv = cfg.get("venv")
+    exports = env_exports(cfg.get("env", {}), venv)
     interpreter = python or (str(PurePosixPath(venv) / "bin/python") if venv else "python3")
     return bash_command("\n".join([*exports, "exec " + shlex.join([interpreter, "-I", "-c", script, *args])]))
 
 
-def probe_wheels(project, target, python):
-    command = wheel_worker_command(target, python, "probe")
+def probe_wheels(project, cfg, python):
+    command = wheel_worker_command(cfg, python, "probe")
     probe = subprocess.run(ssh_argv(project.host, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     if probe.returncode:
         raise ValueError(f"Could not probe Python on {project.host} (SSH exit {probe.returncode}); see diagnostic above")
@@ -2086,16 +2129,16 @@ def uv_project(args):
     return base, lock
 
 
-def check_uv_target(info, expected, actual):
+def check_uv_profile(info, expected, actual):
     from pip._vendor.packaging.markers import Marker
     from pip._vendor.packaging.specifiers import SpecifierSet
 
     if not SpecifierSet(info["requires_python"]).contains(actual["python"], prereleases=True):
-        raise ValueError(f"uv project requires Python {info['requires_python']}; target is {actual['python']}")
+        raise ValueError(f"uv project requires Python {info['requires_python']}, found {actual['python']}")
     for expression in info["markers"]:
         marker = Marker(expression)
         if marker.evaluate(expected["markers"]) != marker.evaluate(actual["markers"]):
-            raise ValueError(f"uv lock target marker changed: {expression}; prepare for this target again")
+            raise ValueError(f"uv lock environment marker changed: {expression}. Prepare again with the current Python profile")
 
 
 def uv_wheel_plan(export, base, profile):
@@ -2108,9 +2151,9 @@ def uv_wheel_plan(export, base, profile):
         raise ValueError("Unsupported pylock format from uv export")
     markers = set(export.get("environments", []))
     info = {"requires_python": export.get("requires-python", ""), "markers": []}
-    check_uv_target(info, profile, profile)
+    check_uv_profile(info, profile, profile)
     if markers and not any(Marker(m).evaluate(profile["markers"]) for m in markers):
-        raise ValueError("uv lock does not support the target environment")
+        raise ValueError("uv lock does not support the remote environment")
     ranks = {tag: i for i, tag in enumerate(profile["tags"])}
     picks = {}
     for package in export.get("packages", []):
@@ -2121,7 +2164,7 @@ def uv_wheel_plan(export, base, profile):
                 continue
         name = canonicalize_name(package["name"])
         if name in picks:
-            raise ValueError(f"Multiple uv pins match the target for {name}")
+            raise ValueError(f"Multiple uv pins for {name} match the Python profile")
         artifacts = package.get("wheels", [])
         if "archive" in package:
             artifacts = [package["archive"]]
@@ -2149,12 +2192,12 @@ def uv_wheel_plan(export, base, profile):
             digest = artifact.get("hashes", {}).get("sha256", "")
             if not re.fullmatch("[a-f0-9]{64}", digest):
                 raise ValueError(f"Missing locked SHA-256 for {filename}")
-            # Prefer the target's highest-ranked tag, then the highest build tag.
+            # Prefer the Python profile's highest-ranked tag, then the highest build tag.
             priority = (-rank, build, filename)
             if best is None or priority > best[0]:
                 best = (priority, (filename, digest, source))
         if best is None:
-            raise ValueError(f"No compatible locked wheel for {name} on the target. "
+            raise ValueError(f"No compatible locked wheel for {name} in the Python profile. "
                              "Git, source-only and external directory dependencies need a wheel-based lock.")
         picks[name] = (str(Version(package["version"])), *best[1])
     info["markers"] = sorted(markers)
@@ -2200,7 +2243,7 @@ def prepare_uv_wheels(args, profile, wheels, temp):
     pins, downloads, to_cache = [], [], []
     for name, (version, filename, digest, source) in sorted(picks.items()):
         pins.append(f"{name}=={version} --hash=sha256:{digest}\n")
-        target = wheels / filename
+        destination = wheels / filename
         url = urlsplit(source)
         if args.wheel_dir:
             path = args.wheel_dir / filename
@@ -2211,7 +2254,7 @@ def prepare_uv_wheels(args, profile, wheels, temp):
             if path.is_file():
                 with path.open("rb") as stream:
                     if hash_stream(stream).hexdigest() == digest:
-                        shutil.copyfile(path, target)
+                        shutil.copyfile(path, destination)
                         continue
             if offline:
                 raise ValueError(f"Offline wheel not cached: {filename}; supply --wheel-dir or prepare online once")
@@ -2220,7 +2263,7 @@ def prepare_uv_wheels(args, profile, wheels, temp):
             continue
         if not path.is_file():
             raise ValueError(f"Missing locked wheel: {filename} in {path.parent}")
-        shutil.copyfile(path, target)
+        shutil.copyfile(path, destination)
     if downloads:
         # Direct, hash-pinned URLs keep private and explicit uv indexes bound to their artifacts.
         download_requirements(downloads, wheels, profile, temp, no_index=True)
@@ -2242,7 +2285,7 @@ def prepare_uv_wheels(args, profile, wheels, temp):
 
 
 def download_requirements(lines, wheels, profile, temp, wheel_dir=None, no_index=False):
-    # All dependencies are already selected for the target. Never resolve its markers on the client.
+    # All dependencies are already selected using the Python profile for marker evaluation.
     normalized = temp / "pins.txt"
     normalized.write_text("".join(lines))
     cmd = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "download",
@@ -2269,7 +2312,7 @@ def download_requirements(lines, wheels, profile, temp, wheel_dir=None, no_index
 def prepare_wheels(lock_path, destination, profile, wheel_dir, uv_args=None):
     if (profile["system"] != "Linux" or profile["implementation"] != "cp" or not profile["tags"]
             or not all(re.fullmatch(r"[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_]+", tag) for tag in profile["tags"])):
-        raise ValueError("Expected a target profile from deps probe")
+        raise ValueError("Expected a Python profile from deps probe")
     destination = destination.expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError(f"Output already exists: {destination}; use a new directory")
@@ -2296,7 +2339,7 @@ def prepare_wheels(lock_path, destination, profile, wheel_dir, uv_args=None):
         for path in sorted(wheels.iterdir()):
             with path.open("rb") as stream:
                 records.append({"filename": path.name, "size": path.stat().st_size, "sha256": hash_stream(stream).hexdigest()})
-        meta = {"format": "runrelay-wheelhouse-v1", "target": profile, "lock_sha256": hashlib.sha256(lock_bytes).hexdigest(),
+        meta = {"format": "runrelay-wheelhouse-v1", "python_profile": profile, "lock_sha256": hashlib.sha256(lock_bytes).hexdigest(),
                 "wheels": records}
         if uv_info is not None:
             meta.update(format="runrelay-wheelhouse-v2", uv=uv_info)
@@ -2309,13 +2352,13 @@ def prepare_wheels(lock_path, destination, profile, wheel_dir, uv_args=None):
     return bundle_digest(meta)
 
 
-def install_wheels(project, target, python, directory, expected=None):
+def install_wheels(project, cfg, python, directory, expected=None):
     meta = json.loads((directory / "manifest.json").read_bytes())
     lock = (directory / "requirements.lock").read_bytes().decode()
     bundle_id = bundle_digest(meta)
     if expected is not None and expected.lower() != bundle_id:
         raise ValueError("Wheelhouse manifest does not match --sha256")
-    command = wheel_worker_command(target, python, "install", str(project.root), bundle_id)
+    command = wheel_worker_command(cfg, python, "install", str(project.root), bundle_id)
     files = {row["filename"]: row["size"] for row in meta["wheels"] if row["filename"].endswith(".whl")}
     return transfer_bundle(project.host, command, [meta, lock], bundle_id, directory / "wheels", files, "venv")
 
@@ -2526,13 +2569,13 @@ def vendor_install_worker(root, bundle_id):
                           "reused": reused, "uploaded_bytes": 0 if reused else meta["size"]}), flush=True)
 
 
-def install_vendor(project, target, python, directory, meta, expected):
+def install_vendor(project, cfg, python, directory, meta, expected):
     validate_vendor(meta)
     bundle_id = bundle_digest(meta)
     if expected is not None and expected.lower() != bundle_id:
         raise ValueError("Vendor manifest does not match --sha256")
     functions = [bundle_digest, validate_vendor, unpack_vendor, vendor_install_worker]
-    command = deps_worker_command(target, python, functions, "vendor_install_worker(*sys.argv[1:])",
+    command = deps_worker_command(cfg, python, functions, "vendor_install_worker(*sys.argv[1:])",
                                   (str(project.root), bundle_id))
     return transfer_bundle(project.host, command, meta, bundle_id, directory, {"vendor.tar.gz": meta["size"]}, "path")
 
@@ -2544,7 +2587,7 @@ def main():
                         help=f"project configuration (init defaults to {DEFAULT_PROJECT_CONFIG}, "
                              f"reads try {DEFAULT_PROJECT_CONFIG} then {FALLBACK_PROJECT_CONFIG})")
     parser.add_argument("--remote-root", dest="root_override", help="override remote storage root for this invocation")
-    parser.add_argument("--target", help="override the project target for this invocation")
+    parser.add_argument("--host", dest="host_override", help="override the project SSH host alias for this invocation")
     subs = parser.add_subparsers(dest="action", required=True)
     update = subs.add_parser("update", help="update this RunRelay executable from GitHub")
     update.add_argument("--ref", help="GitHub branch, tag or commit (defaults to RUNRELAY_REF or main)")
@@ -2556,7 +2599,7 @@ def main():
     prepare.add_argument("--source", "--project", type=Path, help="uv project, Go module or Cargo workspace directory")
     prepare.add_argument("--lock", type=Path, help="pinned requirements file or uv.lock")
     prepare.add_argument("--output", required=True, type=Path, help="new local bundle directory")
-    prepare.add_argument("--target-info", type=Path, help="use saved probe JSON without SSH or project config")
+    prepare.add_argument("--profile", type=Path, help="use a saved Python profile from deps probe without SSH")
     prepare.add_argument("--wheel-dir", type=Path, help="select wheels from a local directory without an index")
     uv_options = prepare.add_argument_group("uv project options")
     uv_mode = uv_options.add_mutually_exclusive_group()
@@ -2572,18 +2615,13 @@ def main():
     install.add_argument("--sha256", help="require the bundle ID printed by deps prepare")
     install.add_argument("--json", action="store_true", help="include bundle digest, cache and transfer statistics")
     for action in (probe, prepare, install):
-        action.add_argument("--python", help="remote Python executable (default: target venv Python or python3)")
-    register = subs.add_parser("add-target", help="save a reusable Linux environment on this Mac")
-    register.add_argument("name")
-    register.add_argument("--host", required=True)
-    register.add_argument("--venv")
-    register.add_argument("--resource-dir", help="pre-provisioned host-local lock directory shared by cooperating SSH accounts")
-    register.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
-    init = subs.add_parser("init", help="create a portable config in a Git project")
-    init.add_argument("--target", required=True)
-    for setup in (init, register):
-        setup.add_argument("--remote-root", help="remote storage root (default: ~/.runrelay)")
-        setup.add_argument("--history-retention", help="finished run history lifetime, e.g. 1h (default) or 7d")
+        action.add_argument("--python", help="remote Python executable (default: project venv Python or python3)")
+    init = subs.add_parser("init", help="create a project configuration for an SSH host")
+    init.add_argument("--host", required=True, help="SSH host alias")
+    init.add_argument("--venv", help="project default virtual environment on the SSH host")
+    init.add_argument("--remote-root", help="remote storage root (default: ~/.runrelay)")
+    init.add_argument("--history-retention", help="finished run history lifetime, e.g. 1h (default) or 7d")
+    init.add_argument("--resource-dir", help="pre-provisioned lock directory shared by cooperating SSH accounts")
     init.add_argument("--project")
     choice = init.add_mutually_exclusive_group(required=True)
     choice.add_argument("--script", help="project-relative Bash script")
@@ -2592,11 +2630,14 @@ def main():
     init.add_argument("--resource-wait", type=int, help="seconds to wait for all resources (default: 0)")
     init.add_argument("--name", default="test", help="task name (default: test)")
     init.add_argument("--include", action="append", default=[], help="additional Git pathspec")
-    init.add_argument("--cwd", default=".", help="working directory in the uploaded project")
+    workdir = init.add_mutually_exclusive_group()
+    workdir.add_argument("--cwd", help="working directory in the uploaded project (default: .)")
+    workdir.add_argument("--remote-cwd", help="absolute working directory on the SSH host, without a source upload")
     init.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                       help="literal task environment variable")
-    subs.add_parser("doctor", help="check manifest, transport tools and target environment")
+    subs.add_parser("doctor", help="check manifest, transport tools and remote environment")
     resources = subs.add_parser("resources", help="list named resources held by RunRelay on the SSH host")
+    resources.add_argument("--resource-dir", help="override the shared lock directory for this query")
     resources.add_argument("--json", action="store_true", help="include holder, run ID and remote directory")
     listing = subs.add_parser("history", help="list this project's retained runs, newest first")
     listing.add_argument("--json", action="store_true", help="print machine-readable run records")
@@ -2627,7 +2668,7 @@ def main():
         gate.add_argument("--check", action="store_true", help="exit 2 on regression, 3 if inconclusive")
     for report in (inspect, compare, experiment):
         report.add_argument("--json", action="store_true", help="print a machine-readable report")
-    requests = subs.add_parser("requests", help="list locally saved request IDs for this target and project")
+    requests = subs.add_parser("requests", help="list locally saved request IDs for this host and project")
     requests.add_argument("--json", action="store_true")
     subs.add_parser("files")
     start = subs.add_parser("start")
@@ -2658,7 +2699,7 @@ def main():
         selects_uv = args.locked or args.frozen or args.offline or any(
             getattr(args, key) for key in UV_REPEATABLE + UV_SWITCHES)
         if args.kind in ("go", "rust"):
-            if args.target_info or args.python or args.wheel_dir or args.lock or selects_uv:
+            if args.profile or args.python or args.wheel_dir or args.lock or selects_uv:
                 parser.error("Go and Rust read dependency files from --source; Python options are not applicable")
             print(prepare_vendor(args.kind, args.source or Path.cwd(), args.output))
             return
@@ -2666,57 +2707,46 @@ def main():
             uv_args = args
         elif args.kind == "uv" or args.source or selects_uv:
             parser.error("uv project options require uv.lock; omit --lock to discover it")
-        if args.target_info:
+        if args.profile:
             if args.python:
-                parser.error("--python selects a live target and cannot be combined with --target-info")
-            profile = json.loads(args.target_info.read_bytes())
+                parser.error("--python selects a live SSH host and cannot be combined with --profile")
+            profile = json.loads(args.profile.read_bytes())
             print(prepare_wheels(args.lock, args.output, profile, args.wheel_dir, uv_args))
             return
-    if args.action == "add-target":
-        env = dict(item.split("=", 1) for item in args.env)
-        env_exports(env, args.venv)
-        target = {"host": safe_name(args.host), "venv": args.venv, "env": env}
-        target.update(storage_options(args))
-        if args.resource_dir is not None:
-            target["resource_dir"] = shared_resource_dir(args.resource_dir)
-        write_config(target_path(args.name), target)
-        return
     if args.action == "init":
         init_project(args, (args.config or Path(DEFAULT_PROJECT_CONFIG)).resolve())
         return
-    # A registered target is enough for a host-wide resource query outside a project.
-    if args.action == "resources" and args.target and args.config is None:
-        cfg_path, cfg = None, {}
-    else:
-        cfg_path, cfg = read_project_config(args.config)
-    name = args.target or cfg.get("target")
-    target = json.loads(target_path(name).read_text()) if name else cfg
+    if args.action == "resources" and args.host_override and args.config is None:
+        list_resources(safe_name(args.host_override), shared_resource_dir(args.resource_dir), args.json)
+        return
+    cfg_path, cfg = read_project_config(args.config)
+    host_setting = args.host_override or cfg.get("host")
+    if host_setting is None:
+        raise ValueError("Set 'host' to an SSH alias in the project configuration or pass --host before the command.")
+    host = safe_name(host_setting)
     if args.action == "resources":
-        list_resources(safe_name(target["host"]), shared_resource_dir(target.get("resource_dir")), args.json)
+        directory = args.resource_dir if args.resource_dir is not None else cfg.get("resource_dir")
+        list_resources(host, shared_resource_dir(directory), args.json)
         return
     root = cfg_path.parent
-    root_setting = cfg.get("remote_root", target.get("remote_root", DEFAULT_REMOTE_ROOT))
-    if args.root_override is not None:
-        root_setting = args.root_override
-    retention = cfg.get("history_retention", target.get("history_retention", DEFAULT_HISTORY_RETENTION))
-    project = RemoteProject(
-        safe_name(target["host"]), safe_name(cfg["project"]), remote_root(root_setting), retention_seconds(retention),
-        shared_resource_dir(target.get("resource_dir"))
-    )
+    root_setting = args.root_override if args.root_override is not None else cfg.get("remote_root", DEFAULT_REMOTE_ROOT)
+    retention = cfg.get("history_retention", DEFAULT_HISTORY_RETENTION)
+    project = RemoteProject(host, safe_name(cfg["project"]), remote_root(root_setting), retention_seconds(retention),
+                            shared_resource_dir(cfg.get("resource_dir")))
     if args.action == "deps":
         if args.deps_action == "install":
             meta = json.loads((args.directory / "manifest.json").read_bytes())
             if meta["format"] == "runrelay-vendor-v1":
-                result = install_vendor(project, target, args.python, args.directory, meta, args.sha256)
+                result = install_vendor(project, cfg, args.python, args.directory, meta, args.sha256)
                 path = result["path"]
             elif meta["format"] in ("runrelay-wheelhouse-v1", "runrelay-wheelhouse-v2"):
-                result = install_wheels(project, target, args.python, args.directory, args.sha256)
+                result = install_wheels(project, cfg, args.python, args.directory, args.sha256)
                 path = result["venv"]
             else:
                 raise ValueError(f"Unknown dependency bundle format: {meta['format']}")
             print(json.dumps(result, indent=2) if args.json else path)
         else:
-            profile = probe_wheels(project, target, args.python)
+            profile = probe_wheels(project, cfg, args.python)
             if args.deps_action == "probe":
                 print(json.dumps(profile, indent=2))
             else:
@@ -2747,7 +2777,7 @@ def main():
         return
     if args.action in ("experiment", "compare"):
         if args.action == "experiment":
-            report = run_experiment(args, cfg, root, target, name, project)
+            report = run_experiment(args, cfg, root, project)
             display = display_experiment
         else:
             if not all(valid_id(rid) for rid in (args.baseline, args.candidate)):
@@ -2765,27 +2795,32 @@ def main():
         return
     if args.action in ("start", "run"):
         rid = submit(project, args.task, args.request_id,
-                     lambda: load_task(cfg, root, target, name, project, args.task), sys.stdout)
+                     lambda: load_task(cfg, root, project, args.task), sys.stdout)
         if args.action == "run":
             sys.exit(wait_for_task(project, rid, args.output, args.timeout))
         return
     if args.action in ("files", "doctor"):
-        files = project_files(cfg, root)
+        tasks = cfg.get("tasks")
+        remote_dirs = [task_remote_cwd(spec) for spec in tasks.values()] if isinstance(tasks, dict) else []
+        upload = not remote_dirs or None in remote_dirs
+        files = project_files(cfg, root) if upload else b""
         if args.action == "files":
-            for entry in files[:-1].split(b"\0"):
+            for entry in files.split(b"\0")[:-1]:
                 print(os.fsdecode(entry))
             return
         receipt_settings(cfg)
-        venv = target.get("venv")
-        exports = env_exports(target.get("env", {}), venv)
-        tasks = cfg.get("tasks")
         if not isinstance(tasks, dict) or not tasks:
             raise ValueError("tasks must be a nonempty JSON object")
-        for task_name in tasks:
-            task_command(tasks, task_name, files, exports)
+        venvs = set()
+        for task_name, spec in tasks.items():
+            venv = task_venv(cfg, spec)
+            task_command(tasks, task_name, files, env_exports(cfg.get("env", {}), venv))
+            if venv is not None:
+                venvs.add(venv)
         needs_resources = any(isinstance(spec, dict) and spec.get("resources") for spec in tasks.values())
-        check_remote_capabilities(project, exports, venv, needs_resources)
-        count = len(files[:-1].split(b"\0"))
+        check_remote_capabilities(project, sorted(venvs), needs_resources, upload=upload,
+                                  remote_dirs=sorted({path for path in remote_dirs if path is not None}))
+        count = files.count(b"\0")
         print(f"OK: {project.host}, {project.directory}, {count} files, history {project.retention}s")
         return
     if not valid_id(args.run_id):

@@ -47,7 +47,7 @@ sudo apt-get install openssh-server bash rsync coreutils findutils util-linux
 
 `coreutils` 提供 `nohup`、`sha256sum`、`stat` 和 `dd`，`findutils` 提供 GNU `find`，`util-linux` 提供 `flock`。远端账号还需能读取 Linux 的 `/proc`，并能写入支持文件锁和目录原子重命名的运行目录。远端 Git、Python 环境、GPU 驱动及 vLLM 等依赖按项目任务准备。
 
-**验证两端。** 两端的 rsync 都需要支持 `--from0` 和 `--copy-dest`。在客户端安装 CLI、注册 SSH 目标并生成 `runrelay.json` 后，从项目目录执行 `runrelay doctor`。它会实际试用两端的 rsync 参数，并检查 SSH 登录和远端工具。[快速开始](#快速开始)
+上传源码时，两端的 rsync 都需要支持 `--from0` 和 `--copy-dest`。生成 `runrelay.json` 后，运行 `runrelay doctor` 检查 SSH 登录和远端工具。它也会验证上传任务所需的 rsync 参数，以及 `remote_cwd` 任务的目录访问权限。[快速开始](#快速开始)
 
 ## 安装
 
@@ -63,16 +63,15 @@ curl -fsSL https://raw.githubusercontent.com/jiweibo/RunRelay/main/install.sh | 
 
 从 `v0.1.013` 起，在客户端运行 `runrelay update` 即可更新。要指定 GitHub 分支、标签或提交，使用 `runrelay update --ref REF`。省略 `--ref` 时，优先使用环境变量 `RUNRELAY_REF`，否则使用 `main`。需要认证时，更新命令与安装器一样支持 `GH_TOKEN` 或 `GITHUB_TOKEN`。
 
-更新命令会替换当前调用的可执行文件并保留其权限。下载内容通过校验且新程序的 `--version` 检查通过后才会原子替换。文件内容相同时会跳过替换。项目配置和目标配置独立于 CLI 更新。
+更新命令会替换当前调用的可执行文件并保留其权限。下载内容通过校验且新程序的 `--version` 检查通过后才会原子替换。文件内容相同时会跳过替换。
 
 ## 快速开始
 
-下面用一个 CPU 测试验证上传、执行和失败回传。将 `build-box` 换成你在 `~/.ssh/config` 中配置的主机别名。首次连接时核对主机指纹，再注册一个可供多个项目复用的目标 `lab`。
+下面用一个 CPU 测试验证上传、执行和失败回传。将 `build-box` 换成你在 `~/.ssh/config` 中配置的主机别名。首次连接时核对主机指纹。
 
 ```sh
 ssh build-box 'uname -s'
 ssh -o BatchMode=yes build-box true
-runrelay add-target lab --host build-box
 ```
 
 在客户端新建一个临时 Git 工作目录。下面的脚本和输入文件都可以保持未提交状态。
@@ -90,7 +89,7 @@ fi
 echo 'check passed'
 SH
 echo ready > input.txt
-runrelay init --target lab --project first-run --name smoke --script check.sh --include input.txt
+runrelay init --host build-box --project first-run --name smoke --script check.sh --include input.txt
 runrelay files
 runrelay doctor
 rid=$(runrelay run smoke)
@@ -112,12 +111,13 @@ runrelay run smoke
 
 读取项目配置时，RunRelay 优先使用 `--config` 指定的路径，该文件读取或解析失败时直接报错。省略 `--config` 时，先读取当前目录的 `runrelay.json`，文件缺失时再读取同目录的 `.runrelay.json`。
 
-文件清单和任务定义放在项目配置中，可以随源码提交。SSH 别名、虚拟环境、机器特有的数据路径可放在客户端目标文件中。下面是一个使用远端 pytest 的项目配置。[通用配置模板](runrelay.json.example)
+将 `host` 设为 `~/.ssh/config` 中的主机别名。文件清单、任务和运行环境统一写入 `runrelay.json`。下面的配置在远端运行 pytest。[通用配置模板](runrelay.json.example)
 
 ```json
 {
   "project": "service-dev",
-  "target": "lab",
+  "host": "build-box",
+  "venv": "/opt/venvs/service",
   "include": ["services/api/", "scripts/"],
   "tasks": {
     "unit": {
@@ -125,28 +125,21 @@ runrelay run smoke
       "command": ["python", "-m", "pytest", "-q", "tests"],
       "env": {"DATASET": "sample"}
     },
-    "check": "bash scripts/check.sh"
+    "check": {"venv": "/opt/venvs/tools", "command": ["bash", "scripts/check.sh"]}
   }
 }
 ```
 
 | 配置项 | 行为 |
 | --- | --- |
-| `project`、`target` | 远端存储按项目名区分。目标文件默认在 `~/.config/runrelay/targets/`，遵循 `XDG_CONFIG_HOME`。 |
+| `project`、`host` | 远端存储按项目名区分。`host` 指定 SSH 主机别名。 |
 | `include` | 相对于配置目录的 Git pathspec，选择已跟踪文件和未被 Git 忽略的新增文件。`runrelay files` 预览本次上传范围。 |
-| `tasks` | 字符串命令交给 Bash；`command` 数组逐项传递字面参数。`cwd` 相对于上传快照，默认为快照根目录。任务应等待子工作完成并返回实际退出码。 |
-| `env`、`venv` | 目标可用 `add-target --env KEY=VALUE --venv /绝对路径` 配置。任务的同名 `env` 优先；虚拟环境的 `bin` 目录会加入任务 PATH。 |
-| `remote_root`、`history_retention` | 可在目标或项目中设置，项目值优先。默认根目录为 `~/.runrelay`，默认完成历史保留 `1h`，也接受正整数秒数或 `30m`、`7d` 等时长。 |
+| `tasks` | 字符串命令交给 Bash，`command` 数组逐项传递字面参数。`cwd` 相对于上传快照，默认为快照根目录。也可以用 `remote_cwd` 指定服务器上的已有目录。任务应等待子工作完成并返回实际退出码。 |
+| `env`、`venv` | 顶层配置是项目默认值。任务可以覆盖单个 `env` 变量，也可以用 Linux 绝对路径指定自己的 `venv`。任务设为 `venv: null` 时跳过虚拟环境配置。RunRelay 先把选中环境的 `bin` 加到 `PATH` 前面，再应用任务级 `env`。 |
+| `remote_root`、`history_retention` | 在项目顶层设置。默认根目录为 `~/.runrelay`，默认完成历史保留 `1h`，也接受正整数秒数或 `30m`、`7d` 等时长。 |
 | `inspect_env`、`metrics` | 按名单记录环境变量，并定义性能指标的单位、方向和容忍度。命令和选中变量会明文保存，请勿将凭据写入其中。 |
 
-例如，为第二台服务器注册环境，再用同一个项目配置运行测试。全局选项 `--config`、`--target`、`--remote-root` 放在子命令前。之后查询同一次运行时沿用原目标、项目和根目录。
-
-```sh
-runrelay add-target staging --host build-staging --venv /opt/venvs/service \
-  --remote-root /mnt/ssd/runrelay --history-retention 6h
-runrelay --target staging doctor
-runrelay --target staging run unit
-```
+用 `runrelay --host build-staging run unit` 临时切换 SSH 主机。另一台服务器的路径或运行环境不同，可以用 `--config` 选择另一份项目配置。查询已有运行时，沿用原来的 SSH 主机、项目名和远端存储根目录。
 
 ## 共享 GPU 与命名资源
 
@@ -167,25 +160,24 @@ runrelay --target staging run unit
 
 ```sh
 rid=$(RUNRELAY_OWNER=perf-agent-a runrelay start bench)
-runrelay --target lab resources --json
+runrelay --host build-box resources --json
 runrelay status "$rid"
 runrelay wait "$rid" --timeout 900
 ```
 
-- **查询占用。** `runrelay resources` 每行展示一项已占用资源及其提交者、SSH 用户、项目、任务、运行 ID 和取得时间。`--json` 还包含请求 ID 和远端运行目录。显式指定已注册的 `--target` 时，可以从项目目录之外查询。`RUNRELAY_OWNER` 是便于联系的提交者标签，默认取客户端用户名。
+- **查询占用。** `runrelay resources` 每行展示一项已占用资源及其提交者、SSH 用户、项目、任务、运行 ID 和取得时间。`--json` 还包含请求 ID 和远端运行目录。在 `resources` 前加 `--host` 可从项目目录之外查询。使用跨账号登记目录时，同时传入 `resources --resource-dir PATH`。`RUNRELAY_OWNER` 是便于联系的提交者标签，默认取客户端用户名。
 - **冲突与等待。** `resource_wait` 默认为 `0`。冲突时用户命令不会启动，运行退出码为 `75`，日志给出持有者及运行 ID。正整数表示在远端等待的秒数，等待状态为 `waiting_resources`。等待期间保留已有 run ID，不占用所申请资源中的任何一项。多个等待者轮询竞争，顺序不保证先进先出。`wait --timeout` 只限制本地观察时间，之后可继续等待同一 ID。已因资源冲突结束的任务若需重试，请使用新的请求 ID。
 - **释放。** 远端 worker 用 Linux `flock` 持有整组资源。SSH 断线后，已启动的任务继续持锁。最后一个持有该文件描述符的进程退出时，内核释放锁；后续申请或查询会清理闲置记录。历史保留时间与锁的有效期独立。保留存活任务的锁文件，删除它可能破坏互斥。
-- **作用域。** 默认登记在远端登录用户的 `~/.runrelay/.resources/<boot-id>/`，同机同账号即使使用不同项目、SSH 别名或 `remote_root` 也能协调。需要不同 SSH 账号互相可见时，把各目标的 `resource_dir` 指向同一个主机本地目录。命名资源只协调使用同一登记目录、并且声明了相同名称的 RunRelay 任务。
+- **作用域。** 默认登记在远端登录用户的 `~/.runrelay/.resources/<boot-id>/`，同机同账号即使使用不同项目、SSH 别名或 `remote_root` 也能协调。需要不同 SSH 账号互相可见时，把各项目的 `resource_dir` 指向同一个主机本地目录。命名资源只协调使用同一登记目录、并且声明了相同名称的 RunRelay 任务。
 
-**跨账号配置。** 例如由管理员给已有的受信任 Unix 组 `gpu-team` 准备专用目录，再由各客户端注册目标。setgid 位让新建锁继承团队的组。目录需支持 `flock` 且对组成员可写。源码、日志、虚拟环境仍保存在各项目自己的 `remote_root` 中。
+**跨账号配置。** 例如由管理员给已有的受信任 Unix 组 `gpu-team` 准备专用目录，再将各项目的 `resource_dir` 指向这个目录。setgid 位让新建锁继承团队的组。目录需支持 `flock` 且对组成员可写。源码、日志、虚拟环境仍保存在各项目自己的 `remote_root` 中。
 
 ```sh
 # 服务器，管理员执行一次
 sudo install -d -o root -g gpu-team -m 2770 /var/lib/runrelay-gpu-locks
 
 # 客户端
-runrelay add-target shared-lab --host gpu-box --resource-dir /var/lib/runrelay-gpu-locks
-runrelay --target shared-lab doctor
+runrelay --host gpu-box resources --resource-dir /var/lib/runrelay-gpu-locks --json
 ```
 
 **压测实践**
@@ -212,26 +204,25 @@ runrelay --target shared-lab doctor
 
 从 v0.1.009 起，可以在办公网的 macOS 或 Linux 客户端为生产网的 Linux CPython 准备 wheelhouse。客户端需要在运行 RunRelay 的 Python 中安装 pip 22+。服务器需要 CPython 3.8+、pip 22+，以及能创建带 pip 的虚拟环境的 `venv` 和 `ensurepip`。Ubuntu 默认 Python 的对应软件包为 `python3-pip` 和 `python3-venv`，可以通过内网软件源预装。可用 `python3 -m pip --version` 检查两端选用的解释器。
 
-下面沿用快速开始中的项目和 `build-box` 主机，安装 `idna` 并用一个任务检查远端版本。将 wheelhouse 放在源码同步范围之外。接入实际项目时，把示例锁文件换成项目针对目标 Linux 的依赖锁。
+下面沿用快速开始中的项目和 `build-box` 主机，安装 `idna` 并用一个任务检查远端版本。将 wheelhouse 放在源码同步范围之外。接入实际项目时，把示例锁文件换成适用于远端 Python 环境的依赖锁。
 
 ```sh
 printf 'idna==3.10\n' > wheelhouse-example.lock
 runrelay deps probe > linux-python.json
-bundle_id=$(runrelay deps prepare --target-info linux-python.json \
+bundle_id=$(runrelay deps prepare --profile linux-python.json \
   --lock wheelhouse-example.lock --output ../wheelhouse-idna)
 env_path=$(runrelay deps install ../wheelhouse-idna --sha256 "$bundle_id")
 
-# 注册同一台主机上的新目标，使任务的 python 和命令行入口使用该环境
-runrelay add-target lab-offline --host build-box --venv "$env_path"
-runrelay --config wheel-check.json init --target lab-offline --name check \
+# 将安装好的虚拟环境设为项目默认值。
+runrelay --config wheel-check.json init --host build-box --venv "$env_path" --name check \
   --include wheelhouse-example.lock --command 'python -m pip show idna'
 rid=$(runrelay --config wheel-check.json run check)
 runrelay --config wheel-check.json log "$rid"
 ```
 
-- **选择目标。** `deps probe` 记录远端架构、Python 版本、SOABI、libc 和兼容 wheel 标签。已有目标默认使用其 `venv/bin/python`，其余目标使用 `python3`。需要其他解释器时，在 `probe` 和 `install` 上指定同一个 `--python /绝对路径/bin/python`。保存的 JSON 可以带到另一台办公网机器上执行 `prepare`。省略 `--target-info` 时会实时探测项目目标。
-- **准备依赖。** 锁文件使用 pip requirements 格式，每项固定为 `包名==版本`，包含适用于目标的全部间接依赖。支持 extras、环境标记和每项一个或多个 SHA-256。使用哈希时，所有生效的条目都要提供哈希。准备阶段会按目标解释环境标记，并检查 wheel 元数据与依赖是否齐全。支持配置在客户端的 pip 软件源，也支持加 `--wheel-dir /本地/wheels` 完全从已有 wheel 目录选包。只有源码分发的包需先在兼容的 Linux 构建环境编译成 wheel。CUDA 驱动和动态库等系统依赖仍由服务器环境提供。
-- **安装和重试。** `prepare` 输出包清单的 SHA-256。`install` 通过 SSH 发送远端缺少的 wheel，核验摘要后在独立虚拟环境中执行 `pip install --no-index --require-hashes` 和 `pip check`。成功后 stdout 仅输出远端环境绝对路径。项目有专用 `env` 或存储根目录时，可以只将原目标配置中的 `venv` 改成该路径，保留其余设置。
+- **保存远端 Python 环境信息。** `deps probe` 记录远端架构、Python 版本、SOABI、libc 和兼容 wheel 标签。默认使用项目顶层的 `venv/bin/python`，未配置时使用 `python3`。需要其他解释器时，在 `probe` 和 `install` 上指定同一个 `--python /绝对路径/bin/python`。保存的 JSON 可以带到另一台办公网机器上执行 `prepare`。省略 `--profile` 时会实时探测项目的 SSH 主机。
+- **准备依赖。** 锁文件使用 pip requirements 格式，每项固定为 `包名==版本`，包含适用于远端 Python 环境的全部间接依赖。支持 extras、环境标记和每项一个或多个 SHA-256。使用哈希时，所有生效的条目都要提供哈希。准备阶段会根据 Python 环境信息求值环境标记，并检查 wheel 元数据与依赖是否齐全。支持配置在客户端的 pip 软件源，也支持加 `--wheel-dir /本地/wheels` 完全从已有 wheel 目录选包。只有源码分发的包需先在兼容的 Linux 构建环境编译成 wheel。CUDA 驱动和动态库等系统依赖仍由服务器环境提供。
+- **安装和重试。** `prepare` 输出包清单的 SHA-256。`install` 通过 SSH 发送远端缺少的 wheel，核验摘要后在独立虚拟环境中执行 `pip install --no-index --require-hashes` 和 `pip check`。成功后 stdout 仅输出远端环境绝对路径。项目有专用 `env` 或存储根目录时，可以将项目或任务的 `venv` 设为该路径。
 - **复用和保留。** `runrelay deps install ../wheelhouse-idna --json` 可查看 `venv`、`reused`、`uploaded_wheels` 和 `uploaded_bytes`。同一远端账号和 `remote_root` 下的项目按 SHA-256 共享 wheel。重试会跳过已完整接收的 wheel。同一包和解释器可直接复用已安装环境。缓存位于 `<remote_root>/.deps/wheelhouse/`，独立于运行历史的保留时间。请把已发布的虚拟环境视为只读，依赖变更后用新的输出目录准备并安装新包。
 
 ### 从 uv 项目准备 wheelhouse
@@ -241,14 +232,14 @@ runrelay --config wheel-check.json log "$rid"
 在已配置 RunRelay 的项目中执行。省略 `--lock` 时会从当前目录向上寻找 `uv.lock`。需要指定其他项目时使用 `--project DIR`，也可以显式传入 `--lock path/to/uv.lock`。项目的首次锁定和后续依赖更新使用 `uv lock`。
 
 ```sh
-# 保存目标 Linux 的 Python 版本、ABI 和兼容标签
+# 保存远端 Python 的版本、ABI 和兼容标签
 runrelay deps probe > linux-python.json
 
-# 读取现有 uv.lock，为目标打包运行依赖
+# 读取现有 uv.lock，为服务器打包运行依赖
 bundle_id=$(runrelay deps prepare --locked --no-dev \
-  --target-info linux-python.json --output ../uv-wheels)
+  --profile linux-python.json --output ../uv-wheels)
 
-# 在远端离线安装，返回的 venv 可直接用于 RunRelay 目标
+# 在远端离线安装，返回的路径可用于项目或任务的 venv
 runrelay deps install ../uv-wheels --sha256 "$bundle_id" --json
 ```
 
@@ -261,11 +252,11 @@ runrelay deps install ../uv-wheels --sha256 "$bundle_id" --json
 
 RunRelay 按远端的 Python 版本、Linux 架构和 ABI 从 uv 导出的候选 wheel 中选择文件，使用锁定来源和 SHA-256 下载并校验。客户端用 pip 获取具体的 wheel URL，需要认证的下载可使用该主机的 `.netrc` 或提供 `--wheel-dir`。本地 find-links 的哈希由 uv 导出时计算。包清单记录原始 `uv.lock` 的 SHA-256 和组选择；安装和远端缓存复用沿用 `deps install`。
 
-项目本身和 workspace 成员随源码同步。所选第三方依赖需要有兼容目标的 wheel。Git、仅源码分发或外部目录依赖可先在兼容环境构建 wheel，并将其作为项目的锁定来源。客户端的 RunRelay 缓存保存完整 wheel，与 uv 自己的缓存分别管理。
+项目本身和 workspace 成员随源码同步。所选第三方依赖需要有与远端 Python 环境兼容的 wheel。Git、仅源码分发或外部目录依赖可先在兼容环境构建 wheel，并将其作为项目的锁定来源。客户端的 RunRelay 缓存保存完整 wheel，与 uv 自己的缓存分别管理。
 
 ## Go 和 Rust 离线构建
 
-从 v0.1.010 起，办公网客户端可以用 Go 或 Cargo 将第三方依赖源码打成 vendor 包。服务器通过 SSH 接收一次，之后多个任务可以复用。编译发生在目标 Linux 上，因此两端可以使用不同的 CPU 架构。
+从 v0.1.010 起，办公网客户端可以用 Go 或 Cargo 将第三方依赖源码打成 vendor 包。服务器通过 SSH 接收一次，之后多个任务可以复用。编译发生在远端 Linux 服务器上，因此两端可以使用不同的 CPU 架构。
 
 **准备工具。** Go 模块需要客户端 Go 1.18+，Rust 项目需要支持 `cargo vendor` 的 Cargo。服务器需提供 Python 3.8+ 标准库以接收依赖包，以及与项目匹配的 Go 或 Rust 工具链、链接器和系统开发库。macOS 可用 `brew install go` 或 `brew install rust`。Ubuntu 可用 `golang-go` 或 `cargo rustc build-essential`，请按项目的 `go.mod`、Rust edition 或 `rust-toolchain.toml` 核对工具链版本。
 
@@ -311,24 +302,27 @@ runrelay deps install ../rust-bundle --sha256 "$rust_id" --json
 
 ## 复用远端已有仓库
 
-**当前版本可以在服务器已有仓库中运行测试；全新提交仍需 rsync。** 默认流程会向本次运行的 `src/` 上传清单文件，可用上次运行的快照复用相同文件。`remote_root` 控制运行数据的存放位置，任务的 `cwd` 只接受快照内的相对路径。
-
-如果应用已经部署在 `/srv/git/app`，可以在一个小型本地 Git 项目中只上传入口脚本，让它进入已有仓库。以下示例假定远端项目有 `scripts/test.sh`，且服务器已安装 Git。
+用 `remote_cwd` 指定 SSH 主机上的已有目录。可以在客户端任意目录生成配置，再检查并运行任务。
 
 ```sh
-cat > test-existing.sh <<'SH'
-set -eu
-cd -- "${APP_REPO:?set APP_REPO to the remote checkout}"
-git rev-parse HEAD
-git status --short
-exec bash scripts/test.sh
-SH
-runrelay init --target lab --project app-on-server --name unit \
-  --script test-existing.sh --env APP_REPO=/srv/git/app
+runrelay init --host build-box --project app-on-server --name unit \
+  --remote-cwd /srv/git/app --command 'python -m pytest -q tests'
+runrelay doctor
 runrelay run unit
 ```
 
-这个入口把远端 HEAD 和工作树状态写进运行日志，`inspect` 中的文件摘要只覆盖上传的入口脚本。测试会读到共享检出目录当时的内容，本机对应用的未提交改动也需要另行送达。多人同时切换分支或写入构建产物时，每次运行使用独立工作树更容易复现。如果后续增加原生远端 Git 模式，可以在服务器把指定 ref 解析为本机已有的提交 SHA，为本次运行创建独立的 detached worktree 并把该 SHA 写入凭证。这样可复用 Git 对象并完全省略源码 rsync。
+如果已有 `runrelay.json`，在 `tasks` 中加入以下配置即可。
+
+```json
+"unit": {
+  "remote_cwd": "/srv/git/app",
+  "command": ["python", "-m", "pytest", "-q", "tests"]
+}
+```
+
+`remote_cwd` 接受 Linux 绝对路径。RunRelay 跳过源码上传，任务直接读取远端目录当前的内容，包括服务器上的未提交改动。每次运行仍有独立的运行 ID，日志、诊断和产物保存在 `remote_root` 下。同一项目也可以保留使用 `include` 上传源码、通过 `cwd` 进入快照内子目录的任务。
+
+`inspect` 会记录远端路径。共享目录可能在两次运行之间变化，因此 `compare` 会将此类比较标为 `inconclusive`。`experiment` 需要使用源码快照的任务。
 
 ## 运行与诊断
 
@@ -342,7 +336,7 @@ runrelay run unit
 | 查询本机保存的提交请求 | `runrelay requests --json` |
 | 查看本次上传的文件摘要、任务设置、状态和指标 | `runrelay inspect RUN_ID --json` |
 
-**网络中断。** 发起昂贵任务前，可以指定 `runrelay run bench --request-id gpu-check-42`。启动确认丢失后，用同一目标和任务重试原命令，会接回已发布的运行。上传尚未完成时，重试会从当前本地工作树重新上传。主动开启另一轮测试时使用新请求 ID。普通提交会自动生成请求 ID，写入标准错误，运行 ID 输出到标准输出首行。`wait --timeout` 限制本机的等待时长，后台任务可以稍后接回。
+**网络中断。** 发起昂贵任务前，可以指定 `runrelay run bench --request-id gpu-check-42`。启动确认丢失后，用同一 SSH 主机、项目、远端存储根目录和任务重试原命令，会接回已发布的运行。上传尚未完成时，重试会从当前本地工作树重新上传。主动开启另一轮测试时使用新请求 ID。普通提交会自动生成请求 ID，写入标准错误，运行 ID 输出到标准输出首行。`wait --timeout` 限制本机的等待时长，后台任务可以稍后接回。
 
 **结果与日志。** `status` 输出数字时，该数字是远端退出码，`result` 返回相同退出码；执行中输出 `running`，等待命名资源时输出 `waiting_resources`，两种状态下 `result` 都返回 75。输出 `interrupted` 或 `unknown` 表示没有确认的退出码，`result` 返回 125。`run` 和 `wait` 在任务失败后把日志尾部及本地路径写到标准错误。下载包含 `output.log` 和 `report.json`，并在可用时包含元数据和退出记录。项目日志可写入 `$RUNRELAY_DIAGNOSTICS_DIR`；下载按文件名顺序选择顶层最多 12 个符合命名规则的普通文件，文件名须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，每个保留末尾最多 1 MiB。大文件的原始和下载大小可在 `report.json` 中核对。
 
@@ -376,8 +370,8 @@ runrelay artifacts get "$rid" reports/summary.json --output ./downloads
 ```
 
 - **选取文件。** 上例将验证后的文件保存到 `./downloads/reports/summary.json`，并将本地路径输出到标准输出。省略 `--output` 时使用 `~/.cache/runrelay/<主机>/<项目>/<运行ID>/artifacts/`，遵循 `XDG_CACHE_HOME`。本地输出目录需支持文件锁和硬链接，例如 APFS 或 ext4 上的目录。清单包含产物目录下的普通文件，跳过符号链接和点开头的路径。
-- **中断后续传。** 在相同输出目录重试同一条 `get` 命令，CLI 会从已保存的字节位置继续。部分数据保存在目标文件旁的隐藏 `.runrelay-*.part` 中，下载结束时核对完整长度、SHA-256 和 SSH 退出状态后才发布文件。远端内容发生变化时会按新摘要重新下载。确认不再续传且没有进行中的下载时，可删除遗留的部分文件。
-- **固定版本。** 在 `get` 命令后加 `--sha256 "$digest"` 可要求下载先前清单中的那个版本。目标文件已存在且摘要相同时直接返回其路径；同名文件内容不同时会提示选择其他输出目录。
+- **中断后续传。** 在相同输出目录重试同一条 `get` 命令，CLI 会从已保存的字节位置继续。部分数据保存在下载文件旁的隐藏 `.runrelay-*.part` 中，下载结束时核对完整长度、SHA-256 和 SSH 退出状态后才发布文件。远端内容发生变化时会按新摘要重新下载。确认不再续传且没有进行中的下载时，可删除遗留的部分文件。
+- **固定版本。** 在 `get` 命令后加 `--sha256 "$digest"` 可要求下载先前清单中的那个版本。下载文件已存在且摘要相同时直接返回其路径；同名文件内容不同时会提示选择其他输出目录。
 
 ## 性能实验
 

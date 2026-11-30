@@ -47,7 +47,7 @@ sudo apt-get install openssh-server bash rsync coreutils findutils util-linux
 
 `coreutils` supplies `nohup`, `sha256sum`, `stat`, and `dd`. `findutils` supplies GNU `find`, and `util-linux` supplies `flock`. The SSH user needs read access to `/proc` and write access to a run directory on a filesystem that supports file locks and atomic directory renames. Install any Git tools, Python environments, GPU drivers, or model servers that your tasks use.
 
-Both ends need rsync with `--from0` and `--copy-dest`. Once you have installed the CLI, registered a target, and created `runrelay.json`, run `runrelay doctor` in the project. It exercises the required rsync options on both ends and checks SSH login and the remote tools. [Quick start](#quick-start)
+Source uploads need rsync with `--from0` and `--copy-dest` on both ends. After creating `runrelay.json`, use `runrelay doctor` to check SSH and the remote tools. It also tests rsync for upload tasks and checks directory access for `remote_cwd` tasks. [Quick start](#quick-start)
 
 ## Installation
 
@@ -65,16 +65,15 @@ To choose another directory, export `RUNRELAY_INSTALL_DIR` before installation. 
 
 From `v0.1.013` onward, run `runrelay update` on the client. To install the CLI from a specific GitHub branch, tag, or commit, use `runrelay update --ref REF`. The ref defaults to `RUNRELAY_REF` if set, or `main` otherwise. For authenticated downloads the updater uses `GH_TOKEN` or `GITHUB_TOKEN`, like the installer.
 
-The updater replaces the executable you invoked and preserves its permissions. It verifies the download and runs the candidate's `--version` before replacing the file atomically. An identical download leaves the executable in place. Project and target configuration are independent of the CLI update.
+The updater replaces the executable you invoked and preserves its permissions. It verifies the download and runs the candidate's `--version` before replacing the file atomically. An identical download leaves the executable in place.
 
 ## Quick start
 
-This CPU-only smoke test checks the upload, remote execution, and failure diagnostics. Replace `build-box` with a host alias from your `~/.ssh/config`. Verify the host fingerprint on the first connection, then register a target named `lab` for use across projects.
+This CPU-only smoke test checks the upload, remote execution, and failure diagnostics. Replace `build-box` with a host alias from your `~/.ssh/config`. Verify the host fingerprint on the first connection.
 
 ```sh
 ssh build-box 'uname -s'
 ssh -o BatchMode=yes build-box true
-runrelay add-target lab --host build-box
 ```
 
 Create a temporary Git working directory on the client. You can leave both the script and its input uncommitted.
@@ -92,7 +91,7 @@ fi
 echo 'check passed'
 SH
 echo ready > input.txt
-runrelay init --target lab --project first-run --name smoke --script check.sh --include input.txt
+runrelay init --host build-box --project first-run --name smoke --script check.sh --include input.txt
 runrelay files
 runrelay doctor
 rid=$(runrelay run smoke)
@@ -114,12 +113,13 @@ The CLI now exits with code `7`. Standard error shows `Expected ready, got <pend
 
 When reading project configuration, RunRelay uses the path supplied with `--config` and reports any error with that file directly. With no `--config`, it tries `runrelay.json` in the current directory. If that file is missing, it tries `.runrelay.json` in the same directory.
 
-Keep file selection and task definitions in the project configuration and commit it with your source. Put SSH aliases, virtual environments, and machine-specific data paths in the client-side target configuration. This example runs pytest on the server. [Configuration template](runrelay.json.example)
+Set `host` to an alias from `~/.ssh/config`. Define file selection, tasks and their environments in `runrelay.json`. This example runs pytest on the server. [Configuration template](runrelay.json.example)
 
 ```json
 {
   "project": "service-dev",
-  "target": "lab",
+  "host": "build-box",
+  "venv": "/opt/venvs/service",
   "include": ["services/api/", "scripts/"],
   "tasks": {
     "unit": {
@@ -127,28 +127,21 @@ Keep file selection and task definitions in the project configuration and commit
       "command": ["python", "-m", "pytest", "-q", "tests"],
       "env": {"DATASET": "sample"}
     },
-    "check": "bash scripts/check.sh"
+    "check": {"venv": "/opt/venvs/tools", "command": ["bash", "scripts/check.sh"]}
   }
 }
 ```
 
 | Setting | Behavior |
 | --- | --- |
-| `project`, `target` | The project name identifies the project's remote storage. Client target files live in `~/.config/runrelay/targets/` by default and respect `XDG_CONFIG_HOME`. |
+| `project`, `host` | The project name identifies its remote storage. `host` selects the SSH alias. |
 | `include` | Git pathspecs relative to the configuration directory select tracked files and new files that Git does not ignore. Preview the upload with `runrelay files`. |
-| `tasks` | Bash evaluates command strings. A `command` array passes each argument literally. `cwd` is relative to the uploaded snapshot and defaults to its root. Tasks should wait for their children and return the actual exit code. |
-| `env`, `venv` | Configure a target with `add-target --env KEY=VALUE --venv /absolute/path`. Task-level environment values take precedence. RunRelay adds the virtual environment's `bin` directory to the task's `PATH`. |
-| `remote_root`, `history_retention` | Set either in the target or project. Project settings take precedence. The default root is `~/.runrelay`. Completed runs stay in the history index for `1h` by default. Use a positive number of seconds or a duration such as `30m` or `7d`. |
+| `tasks` | Bash evaluates command strings. A `command` array passes each argument literally. `cwd` is relative to the uploaded snapshot and defaults to its root. Set `remote_cwd` instead to run in an existing server directory. Tasks should wait for their children and return the actual exit code. |
+| `env`, `venv` | Top-level values apply across the project. A task can override individual `env` keys or set its own `venv` to an absolute Linux path. Task-level `venv: null` skips virtual environment setup. RunRelay prepends the selected environment's `bin` to `PATH` before applying task-level `env`. |
+| `remote_root`, `history_retention` | Set at the project level. The default root is `~/.runrelay`. Completed runs stay in the history index for `1h` by default. Use a positive number of seconds or a duration such as `30m` or `7d`. |
 | `inspect_env`, `metrics` | List environment variables to record and define each metric's unit, direction, and tolerance. Commands and selected variables are stored in plain text. Keep credentials out of both. |
 
-To test the same project on a second server, register its environment and select that target. Global options such as `--config`, `--target`, and `--remote-root` go before the subcommand. Use the same target, project, and root when querying the run later.
-
-```sh
-runrelay add-target staging --host build-staging --venv /opt/venvs/service \
-  --remote-root /mnt/ssd/runrelay --history-retention 6h
-runrelay --target staging doctor
-runrelay --target staging run unit
-```
+Use `runrelay --host build-staging run unit` to change the SSH alias for a single invocation. To use different environment paths or settings on a second server, select a separate project configuration with `--config`. When querying a previous run, use the same SSH host, project and remote root.
 
 ## Shared GPUs and named resources
 
@@ -169,25 +162,24 @@ Since v0.1.012, tasks from different projects, terminals, or agents can reserve 
 
 ```sh
 rid=$(RUNRELAY_OWNER=perf-agent-a runrelay start bench)
-runrelay --target lab resources --json
+runrelay --host build-box resources --json
 runrelay status "$rid"
 runrelay wait "$rid" --timeout 900
 ```
 
-- **See who holds a resource.** `runrelay resources` prints the resource, owner, SSH user, project, task, run ID, and acquisition time. `--json` also includes the request ID and remote run directory. Specify a registered `--target` to query it from outside a project. `RUNRELAY_OWNER` defaults to the client username and can identify the person or agent to contact.
+- **See who holds a resource.** `runrelay resources` prints the resource, owner, SSH user, project, task, run ID, and acquisition time. `--json` also includes the request ID and remote run directory. Pass `--host` before `resources` to query outside a project. For a shared registry, pass `resources --resource-dir PATH` as well. `RUNRELAY_OWNER` defaults to the client username and can identify the person or agent to contact.
 - **Choose how long to wait.** With the default `resource_wait` of `0`, a conflict ends the run with exit code `75` before the command starts. The log identifies the holder and run ID. A positive value sets the remote wait in seconds. A run in `waiting_resources` keeps its ID and holds none of the requested resources. Waiters poll, so acquisition order can vary. `wait --timeout` limits the local wait. You can resume waiting on the same ID. If a run has already ended in a conflict, use a fresh request ID to retry.
 - **Release resources.** The remote worker uses Linux `flock` to hold the whole set. A running task keeps its lock across SSH disconnects. The kernel releases the lock when the last process holding its file descriptor closes it. The next query or acquisition cleans up idle records. Locks have a lifetime independent of history retention. Leave a live task's lock files in place to preserve mutual exclusion.
-- **Choose the registry.** The default is `~/.runrelay/.resources/<boot-id>/` under the remote login account. Projects using the same account and host coordinate even across SSH aliases and different `remote_root` settings. To coordinate across accounts, point each target's `resource_dir` at the same host-local directory. Coordination covers RunRelay tasks that use the same registry and declare matching names.
+- **Choose the registry.** The default is `~/.runrelay/.resources/<boot-id>/` under the remote login account. Projects using the same account and host coordinate even across SSH aliases and different `remote_root` settings. To coordinate across accounts, point each project's `resource_dir` at the same host-local directory. Coordination covers RunRelay tasks that use the same registry and declare matching names.
 
-**Sharing across SSH accounts.** An administrator can create a dedicated directory for an existing, trusted Unix group such as `gpu-team`. It must be group-writable and support `flock`. The setgid bit makes new locks inherit the group. Each client then registers a target using that directory. Project source, logs, and virtual environments stay under each project's own `remote_root`.
+**Sharing across SSH accounts.** An administrator can create a dedicated directory for an existing, trusted Unix group such as `gpu-team`. It must be group-writable and support `flock`. The setgid bit makes new locks inherit the group. Set `resource_dir` to that directory in each project. Project source, logs, and virtual environments stay under each project's own `remote_root`.
 
 ```sh
 # On the server, once, as an administrator
 sudo install -d -o root -g gpu-team -m 2770 /var/lib/runrelay-gpu-locks
 
 # On each client
-runrelay add-target shared-lab --host gpu-box --resource-dir /var/lib/runrelay-gpu-locks
-runrelay --target shared-lab doctor
+runrelay --host gpu-box resources --resource-dir /var/lib/runrelay-gpu-locks --json
 ```
 
 **Benchmarking on a shared GPU**
@@ -214,26 +206,25 @@ Supply the partition and account required by your site. The compute node needs a
 
 Since v0.1.009, you can prepare a wheelhouse on a connected macOS or Linux client for a Linux CPython server with restricted network access. The interpreter running RunRelay on the client needs pip 22+. The server needs CPython 3.8+, pip 22+, and working `venv` and `ensurepip` modules to create a virtual environment with pip. For Ubuntu's default Python, install `python3-pip` and `python3-venv` from an internal mirror if necessary. Run `python3 -m pip --version` on each end to check the selected interpreter.
 
-This example installs `idna` on the `build-box` target from the quick start and checks its version in a task. Keep the wheelhouse outside the source upload. For a real project, use a dependency lock for the target Linux environment.
+This example installs `idna` on the `build-box` host from the quick start and checks its version in a task. Keep the wheelhouse outside the source upload. For a real project, use a dependency lock for the server’s Python environment.
 
 ```sh
 printf 'idna==3.10\n' > wheelhouse-example.lock
 runrelay deps probe > linux-python.json
-bundle_id=$(runrelay deps prepare --target-info linux-python.json \
+bundle_id=$(runrelay deps prepare --profile linux-python.json \
   --lock wheelhouse-example.lock --output ../wheelhouse-idna)
 env_path=$(runrelay deps install ../wheelhouse-idna --sha256 "$bundle_id")
 
-# Register a target on the same host to run Python and its console scripts from this environment.
-runrelay add-target lab-offline --host build-box --venv "$env_path"
-runrelay --config wheel-check.json init --target lab-offline --name check \
+# Use the installed environment as the project default.
+runrelay --config wheel-check.json init --host build-box --venv "$env_path" --name check \
   --include wheelhouse-example.lock --command 'python -m pip show idna'
 rid=$(runrelay --config wheel-check.json run check)
 runrelay --config wheel-check.json log "$rid"
 ```
 
-- **Identify the target.** `deps probe` records the remote architecture, Python version, SOABI, libc, and compatible wheel tags. It uses the target's `venv/bin/python` if configured, otherwise `python3`. To select a different interpreter, pass the same `--python /absolute/path/bin/python` to `probe` and `install`. You can move the JSON to another connected machine for `prepare`. Omit `--target-info` to probe the project's target when preparing.
-- **Prepare the wheels.** Use a pip requirements file that pins every applicable dependency, including transitive ones, as `name==version`. Extras, environment markers, and one or more SHA-256 hashes per entry are supported. If you use hashes, supply them for all active entries. RunRelay evaluates markers for the target, checks wheel metadata, and verifies that dependencies are present. Use your client's configured pip indexes or pass `--wheel-dir /local/wheels` to select entirely from local files. For source-only distributions, build a wheel in a compatible Linux environment first. The server provides system dependencies such as CUDA drivers and shared libraries.
-- **Install and retry.** `prepare` prints the SHA-256 of the bundle manifest. `install` sends missing wheels over SSH, verifies their digests, then runs `pip install --no-index --require-hashes` and `pip check` in a dedicated virtual environment. On success, stdout contains only the absolute path to the remote environment. If your target already defines project-specific variables or storage settings, update its `venv` to that path.
+- **Save the remote Python profile.** `deps probe` records the remote architecture, Python version, SOABI, libc, and compatible wheel tags. It uses the project-level `venv/bin/python` if configured, otherwise `python3`. To select a different interpreter, pass the same `--python /absolute/path/bin/python` to `probe` and `install`. You can move the JSON to another connected machine for `prepare`. Omit `--profile` to probe the project's SSH host when preparing.
+- **Prepare the wheels.** Use a pip requirements file that pins every applicable dependency, including transitive ones, as `name==version`. Extras, environment markers, and one or more SHA-256 hashes per entry are supported. If you use hashes, supply them for all active entries. RunRelay evaluates markers using the Python profile, checks wheel metadata, and verifies that dependencies are present. Use your client's configured pip indexes or pass `--wheel-dir /local/wheels` to select entirely from local files. For source-only distributions, build a wheel in a compatible Linux environment first. The server provides system dependencies such as CUDA drivers and shared libraries.
+- **Install and retry.** `prepare` prints the SHA-256 of the bundle manifest. `install` sends missing wheels over SSH, verifies their digests, then runs `pip install --no-index --require-hashes` and `pip check` in a dedicated virtual environment. On success, stdout contains only the absolute path to the remote environment. Set the project or task `venv` to that path.
 - **Reuse the cache.** `runrelay deps install ../wheelhouse-idna --json` reports `venv`, `reused`, `uploaded_wheels`, and `uploaded_bytes`. Projects under the same remote account and `remote_root` share wheels by SHA-256. A retry skips complete wheels. The same bundle and interpreter can reuse an installed environment. The cache lives under `<remote_root>/.deps/wheelhouse/` and is independent of history retention. Treat installed environments as read-only. When dependencies change, prepare a new bundle in a fresh output directory and install it.
 
 ### Prepare a wheelhouse from a uv project
@@ -243,14 +234,14 @@ Since v0.1.011, you can prepare dependencies directly from `pyproject.toml` and 
 Run the following in a project configured for RunRelay. With no `--lock`, RunRelay searches upward from the current directory for `uv.lock`. Use `--project DIR` to select a project or `--lock path/to/uv.lock` to select the file explicitly. Create or update the lock with `uv lock`.
 
 ```sh
-# Save the Linux target’s Python version, ABI, and compatible wheel tags.
+# Save the remote Python version, ABI, and compatible wheel tags.
 runrelay deps probe > linux-python.json
 
-# Use the existing uv.lock to prepare runtime dependencies for the target.
+# Use the existing uv.lock to prepare runtime dependencies for the server.
 bundle_id=$(runrelay deps prepare --locked --no-dev \
-  --target-info linux-python.json --output ../uv-wheels)
+  --profile linux-python.json --output ../uv-wheels)
 
-# Install offline on the server. Use the returned venv path in your RunRelay target.
+# Install offline on the server. Use the returned venv path in your project or task configuration.
 runrelay deps install ../uv-wheels --sha256 "$bundle_id" --json
 ```
 
@@ -267,7 +258,7 @@ The project and its workspace members travel with the source. Each selected thir
 
 ## Offline Go and Rust builds
 
-Since v0.1.010, a connected client can use Go or Cargo to vendor third-party source dependencies. Upload the bundle once over SSH and reuse it across tasks. Compilation takes place on the Linux target, so the client and server may use different CPU architectures.
+Since v0.1.010, a connected client can use Go or Cargo to vendor third-party source dependencies. Upload the bundle once over SSH and reuse it across tasks. Compilation takes place on the Linux server, so the client and server may use different CPU architectures.
 
 **Toolchains.** The client needs Go 1.18+ for Go modules or a version of Cargo supporting `cargo vendor` for Rust projects. The server needs the Python 3.8+ standard library to receive bundles, plus the project's Go or Rust toolchain, linker, and system development libraries. On macOS, use `brew install go` or `brew install rust`. Ubuntu provides `golang-go` or `cargo rustc build-essential`. Check versions against `go.mod`, the Rust edition, or `rust-toolchain.toml`.
 
@@ -313,24 +304,27 @@ Installing the same ID again under the same account and `remote_root` returns `r
 
 ## Existing remote checkouts
 
-**You can run tests in an existing server checkout. New submissions still use rsync.** By default, RunRelay uploads selected files to the run's `src/` directory and can reuse identical files from the previous snapshot. `remote_root` controls where run data lives. A task's `cwd` must be a relative path inside the snapshot.
-
-If the application already lives at `/srv/git/app`, a small local Git project can upload just a launcher that enters that checkout. This example assumes the server has Git and the remote project contains `scripts/test.sh`.
+Use `remote_cwd` to run a task directly in an existing directory on the SSH host. To create a config in any client directory, run the following command.
 
 ```sh
-cat > test-existing.sh <<'SH'
-set -eu
-cd -- "${APP_REPO:?set APP_REPO to the remote checkout}"
-git rev-parse HEAD
-git status --short
-exec bash scripts/test.sh
-SH
-runrelay init --target lab --project app-on-server --name unit \
-  --script test-existing.sh --env APP_REPO=/srv/git/app
+runrelay init --host build-box --project app-on-server --name unit \
+  --remote-cwd /srv/git/app --command 'python -m pytest -q tests'
+runrelay doctor
 runrelay run unit
 ```
 
-The launcher records the remote HEAD and working-tree status in the run log. File digests in `inspect` cover only the uploaded launcher. The test reads the shared checkout as it exists at execution time. Local edits to the application need a separate transfer. If multiple users switch branches or write build outputs, use a separate worktree per run for reproducibility. A possible future native Git mode could resolve a ref to a commit already on the server, create a detached worktree, and record its SHA in the receipt, allowing runs to reuse Git objects without a source upload.
+To add the same task to an existing `runrelay.json`, place this entry under `tasks`.
+
+```json
+"unit": {
+  "remote_cwd": "/srv/git/app",
+  "command": ["python", "-m", "pytest", "-q", "tests"]
+}
+```
+
+`remote_cwd` takes an absolute Linux path. RunRelay skips the source upload and runs the command against the live directory, including any uncommitted changes already on the server. The task still gets its own run ID, log, diagnostics, and artifacts under `remote_root`. A project can mix these tasks with tasks that upload `include` files and use a snapshot-relative `cwd`.
+
+`inspect` records the remote path. The shared directory may change between runs, so `compare` reports an inconclusive verdict for these runs and `experiment` requires snapshot-based tasks.
 
 ## Runs and diagnostics
 
@@ -344,7 +338,7 @@ The launcher records the remote HEAD and working-tree status in the run log. Fil
 | List submission requests saved on this client | `runrelay requests --json` |
 | Inspect uploaded file digests, task settings, status, and metrics | `runrelay inspect RUN_ID --json` |
 
-**Recovering after a disconnect.** Give an expensive run a request ID, for example `runrelay run bench --request-id gpu-check-42`. If the launch acknowledgement is lost, retry the same command with the same target and task to reconnect to the published run. If the upload never finished, the retry uploads from the current local working tree. Use a new request ID for an intentional new run. By default, RunRelay generates a request ID and writes it to stderr. The run ID is the first line of stdout. `wait --timeout` limits how long the client waits, so you can reconnect to the background task later.
+**Recovering after a disconnect.** Give an expensive run a request ID, for example `runrelay run bench --request-id gpu-check-42`. If the launch acknowledgement is lost, retry the same command with the same host, project, remote root and task to reconnect to the published run. If the upload never finished, the retry uploads from the current local working tree. Use a new request ID for an intentional new run. By default, RunRelay generates a request ID and writes it to stderr. The run ID is the first line of stdout. `wait --timeout` limits how long the client waits, so you can reconnect to the background task later.
 
 **Results and logs.** A numeric `status` is the remote exit code. `result` returns that code. While `status` is `running` or `waiting_resources`, `result` returns 75. For `interrupted` or `unknown`, it returns 125 because the remote exit code is unconfirmed. On failure, `run` and `wait` print the log tail and local diagnostics path to stderr. The download includes `output.log` and `report.json`, plus metadata and the exit record when available.
 

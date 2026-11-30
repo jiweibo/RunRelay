@@ -9,7 +9,7 @@ RULE = {"unit": "items/s", "direction": "higher", "max_regression_pct": 5}
 
 
 def completed(**overrides):
-    receipt = {"files": {}, "git_commit": "commit", "command": "bench", "cwd": ".", "target": "lab",
+    receipt = {"files": {}, "git_commit": "commit", "command": "bench", "cwd": ".",
                "host": "gpu", "venv": None, "inspect_env": [], "environment": {}, "metric_rules": {"rate": RULE}}
     return {"run_id": "fixture", "task": "bench", "state": "succeeded", "exit_code": 0, "receipt": receipt,
             "metrics": {"rate": 100}, "conditions": {"batch": 4}, "metrics_error": None, **overrides}

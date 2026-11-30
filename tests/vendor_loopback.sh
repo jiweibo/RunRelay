@@ -90,7 +90,7 @@ echo 'fn main() { println!("{}{}", relay_dep::MESSAGE, relay_reg::SUFFIX); }' >r
 python3 - <<'PY'
 import json
 from pathlib import Path
-Path("runrelay.json").write_text(json.dumps({"project": "vendor-test", "target": "lab",
+Path("runrelay.json").write_text(json.dumps({"project": "vendor-test", "host": "loopback",
     "include": ["go-app", "rust-app"], "tasks": {}}))
 PY
 for lang in go rust; do

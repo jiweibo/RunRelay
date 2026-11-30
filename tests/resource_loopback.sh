@@ -26,7 +26,7 @@ for name, tasks in (("alpha", {"hold": task("hold", ["port:18901", "GPU0"])}),
                               "queue": task("failure", ["cpu", "gpu0"], 60),
                               "expire": task("unwanted", ["port:18901"], 1),
                               "independent": task("independent", ["cpu"])})):
-    Path(name + ".json").write_text(json.dumps({"project": name, "target": "lab", "include": ["resource-task.sh"],
+    Path(name + ".json").write_text(json.dumps({"project": name, "host": "loopback", "include": ["resource-task.sh"],
                                                 "remote_root": "~/resource " + name, "tasks": tasks}))
 PY
 a=("$cli" --config alpha.json)
@@ -35,7 +35,7 @@ b=("$cli" --config beta.json)
 holder=$(RUNRELAY_OWNER='perf agent' "${a[@]}" start hold)
 for _ in {1..100}; do [[ -f "$fixture/remote/holder-ready" ]] && break; sleep .05; done
 test -f "$fixture/remote/holder-ready"
-(cd "$fixture" && "$cli" --target lab resources --json) >"$fixture/holders.json"
+(cd "$fixture" && "$cli" --host loopback resources --json) >"$fixture/holders.json"
 python3 - "$fixture/holders.json" "$holder" <<'PY'
 import json, sys
 items = json.load(open(sys.argv[1]))

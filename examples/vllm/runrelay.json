@@ -1,5 +1,7 @@
 {
-  "target": "vllm-lab",
+  "host": "gpu-lab",
+  "venv": "/opt/venvs/vllm",
+  "env": {"MODEL_DIR": "/srv/models/test", "CUDA_VISIBLE_DEVICES": "0"},
   "project": "vllm-bench",
   "include": ["vllm.sh", "hotspots.sql"],
   "inspect_env": ["MODEL_DIR", "CUDA_VISIBLE_DEVICES"],

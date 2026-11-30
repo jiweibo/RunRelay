@@ -1,5 +1,5 @@
 {
-  "target": "lab",
+  "host": "build-box",
   "project": "my-project",
   "include": ["scripts/", "src/", "tests/"],
   "tasks": {

@@ -45,15 +45,14 @@ class HistoryTests(unittest.TestCase):
         self.remote.mkdir()
         self.storage = self.remote / "runs with spaces" / "app"
         self.config = self.local / "runrelay.json"
-        self.config.write_text(json.dumps({"project": "app", "target": "lab"}))
+        self.config.write_text(json.dumps({"project": "app", "host": "fake",
+                                           "remote_root": "~/runs with spaces", "history_retention": "3h"}))
         ssh = self.local / "ssh"
         ssh.write_text('#!/bin/bash\ncd "$SERVER" && exec /bin/sh -c "${!#}"\n')
         ssh.chmod(0o755)
         self.env = {**os.environ, "SERVER": str(self.remote),
                     "PATH": str(self.local) + os.pathsep + os.environ["PATH"],
                     "XDG_CONFIG_HOME": str(self.local / "config")}
-        self.cli("add-target", "lab", "--host", "fake", "--remote-root", "~/runs with spaces",
-                 "--history-retention", "3h")
 
     def cli(self, *args):
         return subprocess.check_output([str(CLI), *args], cwd=self.local, env=self.env, text=True)
@@ -91,7 +90,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_project_and_command_line_root_precedence(self):
         self.entry(finished=int(time.time()))
-        self.config.write_text(json.dumps({"project": "app", "target": "lab", "remote_root": "/another/root"}))
+        self.config.write_text(json.dumps({"project": "app", "host": "fake", "remote_root": "/another/root"}))
         self.assertEqual(self.history(), [])
         records = self.history("--remote-root", str(self.storage.parent))
         self.assertEqual([r["run_id"] for r in records], [RID])

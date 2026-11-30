@@ -6,11 +6,9 @@
 
 在 Mac 上安装 RunRelay，将此目录作为 Git 工作目录使用。如果从压缩包解压且目录不在 Git 仓库中，先在此目录执行 `git init`。示例的 runrelay.json 只同步 vllm.sh 和 hotspots.sql。
 
-Linux 目标需要可用的 GPU，已下载的模型权重及 tokenizer，Bash 4+、setsid、GNU coreutils、curl、python3，以及支持 `vllm serve` 和 `vllm bench serve` 的 vLLM 环境。profile 还需要支持 `--profiler-config`、`/start_profile` 和 `/stop_profile` 的 vLLM 版本，以及 PATH 中的 `trace_processor_shell`。按远端实际路径和 GPU 分配修改以下命令。
+远端 Linux 主机需要可用的 GPU，已下载的模型权重及 tokenizer，Bash 4+、setsid、GNU coreutils、curl、python3，以及支持 `vllm serve` 和 `vllm bench serve` 的 vLLM 环境。profile 还需要支持 `--profiler-config`、`/start_profile` 和 `/stop_profile` 的 vLLM 版本，以及 PATH 中的 `trace_processor_shell`。在示例的 `runrelay.json` 中按实际环境修改 `host`、`venv`、`MODEL_DIR` 和 `CUDA_VISIBLE_DEVICES`。
 
 ```bash
-runrelay add-target vllm-lab --host gpu-lab --venv /opt/venvs/vllm \
-  --env MODEL_DIR=/srv/models/test --env CUDA_VISIBLE_DEVICES=0
 cd examples/vllm
 runrelay doctor
 runrelay files
@@ -18,7 +16,7 @@ runrelay run bench
 profile_id=$(runrelay run profile)
 ```
 
-`gpu-lab` 是 Mac 上的 SSH 别名。已有目标也可以用 `runrelay --target 已有目标 run bench` 选择，确保它提供 MODEL_DIR 和 vllm 命令。doctor 检查通用执行环境。先跑 bench 可验证模型加载和客户端参数，再跑 profile 验证采集接口。使用租用的 GPU 或作业调度系统时，需在已有分配内运行。
+`gpu-lab` 是 Mac 上的 SSH 别名。`runrelay doctor` 检查 SSH 连接和虚拟环境。先跑 bench 可验证模型加载和客户端参数，再跑 profile 验证采集接口。使用租用的 GPU 或作业调度系统时，需在已有分配内运行。
 
 示例配置从 v0.1.012 起为 bench 和 profile 声明同一组 `gpu0`、`port:18901`。若改用其他卡或修改 `PORT`，请同步更新两个任务的资源名称及实际设备、端口设置。运行期间可用 `runrelay resources` 查看持有者和运行 ID。在 Slurm 上请使用计算节点分配的 GPU 和端口。[共享 GPU 与 Slurm 配置](../../README.zh-CN.md#共享-gpu-与命名资源)
 
@@ -49,7 +47,7 @@ profile_id=$(runrelay run profile)
 
 任务先做四个请求的预热，然后打印正式测量结果，包括当前 vLLM 版本提供的 completed、output_throughput、p99_ttft_ms、p99_tpot_ms、p99_e2el_ms。可通过项目任务的 env 调整 PROMPTS、CONCURRENCY、PORT、START_TIMEOUT 和 CLIENT_TIMEOUT。基线与候选使用相同环境、相同负载，分别多次运行 bench。再根据 profile 的算子、GPU kernel 和拷贝耗时提出候选改动，回到 bench 验证实际收益。
 
-示例将正式测量的吞吐量和可用延迟写入 RunRelay 的 `metrics.json`。预热数据仅用于检查。项目示例将输出吞吐量的回退阈值设为 3%，P99 首 token 延迟的回退阈值设为 5%，可根据环境的测量波动调整。模式、并发数、请求数、种子和输入输出长度随测量记录，目标模型目录和 CUDA_VISIBLE_DEVICES 随运行凭证记录。分别保存改动前后两次 `runrelay run bench` 打印的 ID，再运行以下命令。比较 bench 和 profile 时，报告会标明测量条件不同。
+示例将正式测量的吞吐量和可用延迟写入 RunRelay 的 `metrics.json`。预热数据仅用于检查。项目示例将输出吞吐量的回退阈值设为 3%，P99 首 token 延迟的回退阈值设为 5%，可根据环境的测量波动调整。模式、并发数、请求数、种子和输入输出长度随测量记录，模型目录和 CUDA_VISIBLE_DEVICES 随运行凭证记录。分别保存改动前后两次 `runrelay run bench` 打印的 ID，再运行以下命令。比较 bench 和 profile 时，报告会标明测量条件不同。
 
 ```bash
 runrelay inspect "$candidate" --json

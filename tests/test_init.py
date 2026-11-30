@@ -62,28 +62,41 @@ class InitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Looked for runrelay.json and .runrelay.json", result.stderr)
 
+    def test_project_requires_an_ssh_host(self):
+        (self.repo / "runrelay.json").write_text(json.dumps({"project": "demo"}))
+        result = self.cli("files", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Set 'host' to an SSH alias", result.stderr)
+
+    def test_invalid_project_venv_is_rejected_by_init(self):
+        result = self.cli("init", "--host", "lab", "--script", "build.sh", "--venv", "venv", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("venv must be an absolute Linux path", result.stderr)
+
     def test_init_uses_default_name_with_existing_dotfile(self):
         self.write_files_config(".runrelay.json", "dotfile.txt")
         dotfile = self.repo / ".runrelay.json"
         original = dotfile.read_bytes()
-        self.cli("init", "--target", "lab", "--script", "build.sh")
+        self.cli("init", "--host", "lab", "--script", "build.sh")
         self.assertTrue((self.repo / "runrelay.json").is_file())
         self.assertEqual(dotfile.read_bytes(), original)
 
     def test_init_can_write_explicit_config(self):
-        self.cli("--config", ".runrelay.json", "init", "--target", "lab", "--script", "build.sh")
+        self.cli("--config", ".runrelay.json", "init", "--host", "lab", "--script", "build.sh")
         self.assertTrue((self.repo / ".runrelay.json").is_file())
         self.assertFalse((self.repo / "runrelay.json").exists())
 
-    def test_init_resource_flags_and_shared_target(self):
-        self.cli("init", "--target", "lab", "--script", "build.sh", "--resource", "gpu0",
-                 "--resource", "port:18901", "--resource-wait", "30")
-        spec = json.loads((self.repo / "runrelay.json").read_text())["tasks"]["test"]
+    def test_init_resource_flags_and_project_defaults(self):
+        self.cli("init", "--host", "lab", "--script", "build.sh", "--resource", "gpu0",
+                 "--resource", "port:18901", "--resource-wait", "30",
+                 "--resource-dir", "/srv/relay-team", "--venv", "/opt/venvs/test")
+        config = json.loads((self.repo / "runrelay.json").read_text())
+        self.assertEqual(config["host"], "lab")
+        self.assertEqual(config["resource_dir"], "/srv/relay-team")
+        self.assertEqual(config["venv"], "/opt/venvs/test")
+        spec = config["tasks"]["test"]
         self.assertEqual(spec["resources"], ["gpu0", "port:18901"])
         self.assertEqual(spec["resource_wait"], 30)
-        self.cli("add-target", "lab", "--host", "gpu", "--resource-dir", "/srv/relay-team")
-        target = Path(self.env["XDG_CONFIG_HOME"]) / "runrelay/targets/lab.json"
-        self.assertEqual(json.loads(target.read_text())["resource_dir"], "/srv/relay-team")
 
     def test_named_task_and_standalone_install(self):
         # An installation containing only the CLI can configure general tasks.
@@ -92,7 +105,7 @@ class InitTests(unittest.TestCase):
         installed.chmod(0o755)
         (self.repo / "src").mkdir()
         (self.repo / "src/source.txt").write_text("test")
-        self.cli("init", "--target", "lab", "--script", "build.sh", "--name", "build",
+        self.cli("init", "--host", "lab", "--script", "build.sh", "--name", "build",
                  "--cwd", "src", "--include", "src", "--env", "MODE=debug",
                  "--remote-root", "/srv/relay", "--history-retention", "2h", executable=installed)
         config = json.loads((self.repo / "runrelay.json").read_text())
