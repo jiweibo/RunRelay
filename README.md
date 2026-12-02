@@ -111,11 +111,11 @@ The CLI now exits with code `7`. Standard error shows `Expected ready, got <pend
 
 Run `runrelay doctor` to check all tasks before the first run or after changing the host, tasks, or environment. Use `runrelay doctor unit` to check one task. Task-specific checks use only that task's source mode, directories, virtual environment, and resource declarations. Both forms check the SSH host, remote tools, and run storage. Use `runrelay doctor --help` for the checklist in your terminal.
 
-The report shows each selected task's source mode, remote working directory, and effective virtual environment. For rsync snapshots and Git worktrees, `<run_id>` marks the directory that a later run will allocate. Each check performed is marked `[PASS]` or `[FAIL]`. A failed check makes the command exit with code 1.
+The report shows each selected task's source mode, remote working directory, and effective virtual environment. For rsync snapshots, `<run_id>` marks the directory that a later run will allocate. Each check performed is marked `[PASS]` or `[FAIL]`. A failed check makes the command exit with code 1.
 
 - **Project configuration.** Validates task settings such as commands, working directories, and environment variables. For upload tasks, it builds the source file list from `include` and checks that a configured `cwd` contains selected files.
 - **SSH and Linux tools.** Checks for the local SSH client and opens a non-interactive session. It checks the remote tools used to run tasks, record results, and retrieve diagnostics, including Bash, GNU utilities, `flock`, and access to `/proc`.
-- **Source preparation.** For uploads, runs an rsync dry run with `--from0` and `--copy-dest` on both ends. For `remote_cwd` or `remote_basis`, checks that the remote directory can be entered. For `git_worktree`, checks that the remote repository has the local `HEAD` commit.
+- **Source preparation.** For uploads, runs an rsync dry run with `--from0` and `--copy-dest` on both ends. Checks access to the working directory under `remote_project_dir` and to any `remote_basis` reference. For `remote_workspace`, also checks the permissions to write or create it.
 - **Storage and task environment.** Checks permissions for remote run storage and its `.history` directory, and verifies that `bin/python` is executable in the virtual environments selected by the tasks. If tasks declare named resources, it checks access to the resource registry and that the registry enforces exclusive locking.
 
 ## Project configuration
@@ -147,7 +147,7 @@ Set `host` to an alias from `~/.ssh/config`. Define file selection, tasks and th
 | --- | --- |
 | `project`, `host` | The project name identifies its remote storage. `host` selects the SSH alias. |
 | `include` | Git pathspecs relative to the configuration directory select tracked files and new files that Git does not ignore. Preview the upload with `runrelay files`. |
-| `tasks` | Bash evaluates command strings. A `command` array passes each argument literally. `cwd` is relative to the uploaded snapshot and defaults to its root. Set `remote_cwd` instead to run in an existing server directory. Tasks should wait for their children and return the actual exit code. |
+| `tasks` | Bash evaluates command strings. A `command` array passes each argument literally. `cwd` is relative to the source root and defaults to `.`. The source root is the uploaded snapshot, the configured `remote_workspace`, or the existing `remote_project_dir`. Tasks should wait for their children and return the actual exit code. |
 | `env`, `venv` | Top-level values apply across the project. A task can override individual `env` keys or set its own `venv` to an absolute Linux path. Task-level `venv: null` skips virtual environment setup. RunRelay prepends the selected environment's `bin` to `PATH` before applying task-level `env`. |
 | `remote_root`, `history_retention` | Set at the project level. The default root is `~/.runrelay`. Completed runs stay in the history index for `1h` by default. Use a positive number of seconds or a duration such as `30m` or `7d`. |
 | `inspect_env`, `metrics` | List environment variables to record and define each metric's unit, direction, and tolerance. Commands and selected variables are stored in plain text. Keep credentials out of both. |
@@ -315,11 +315,11 @@ Installing the same ID again under the same account and `remote_root` returns `r
 
 ## Existing remote checkouts
 
-Use `remote_cwd` to run a task directly in an existing directory on the SSH host. To create a config in any client directory, run the following command.
+Use `remote_project_dir` as the source root for a task that runs directly on an existing checkout. You can create this config in any client directory.
 
 ```sh
 runrelay init --host build-box --project app-on-server --name unit \
-  --remote-cwd /srv/git/app --command 'python -m pytest -q tests'
+  --remote-project-dir /srv/git/app --cwd services/api --command 'python -m pytest -q tests'
 runrelay doctor
 runrelay run unit
 ```
@@ -328,18 +328,19 @@ To add the same task to an existing `runrelay.json`, place this entry under `tas
 
 ```json
 "unit": {
-  "remote_cwd": "/srv/git/app",
+  "remote_project_dir": "/srv/git/app",
+  "cwd": "services/api",
   "command": ["python", "-m", "pytest", "-q", "tests"]
 }
 ```
 
-`remote_cwd` takes an absolute Linux path. RunRelay skips the source upload and runs the command against the live directory, including any uncommitted changes already on the server. The task still gets its own run ID, log, diagnostics, and artifacts under `remote_root`. A project can mix these tasks with tasks that upload `include` files and use a snapshot-relative `cwd`.
+`remote_project_dir` takes an absolute Linux path. This task runs in `/srv/git/app/services/api` against the existing files, including uncommitted changes on the server. Omitting `cwd` runs from `/srv/git/app`. RunRelay skips the source upload and keeps the run ID, logs, diagnostics, and artifacts under `remote_root`.
 
-`inspect` records the remote path. The shared directory may change between runs, so `compare` reports an inconclusive verdict for these runs and `experiment` requires snapshot-based tasks.
+`inspect` records the remote source root and the relative `cwd`. The shared directory may change between runs, so `compare` reports an inconclusive verdict for these runs and `experiment` requires snapshot-based tasks.
 
 ### Reuse files from a remote directory
 
-Add `remote_basis` to an upload task to let rsync use an existing remote directory when building the run snapshot, including on the first run. The reference can be a Git checkout or any directory with the same layout as the local project. RunRelay compares file contents and copies matching files on the server. The local `include` list still controls which files go into the snapshot, and `cwd` is relative to that snapshot. Keep the reference directory stable during transfer. RunRelay also checks its latest saved upload snapshot when available.
+An upload task with `remote_basis` alone uses that directory as an rsync reference and runs from a separate source snapshot each time. The reference can be a Git checkout or any directory with the same layout as the local project. RunRelay compares file contents and copies matching files on the server. The local `include` list still controls which files go into the snapshot, and `cwd` is relative to that snapshot. Keep the reference directory stable during transfer. RunRelay also checks its latest saved upload snapshot when available.
 
 ```sh
 runrelay init --host build-box --name unit --remote-basis /srv/git/app \
@@ -347,21 +348,32 @@ runrelay init --host build-box --name unit --remote-basis /srv/git/app \
 runrelay run unit
 ```
 
-### Create a Git worktree for each run
+Use `remote_project_dir` on its own for tasks that run existing server files. A project can mix tasks that use different modes.
 
-Use `git_worktree` when the task needs Git metadata or you want to transfer a Git patch. The configuration must be at the local Git repository root. RunRelay creates a detached worktree from the exact local `HEAD` commit in the remote repository, then sends and applies a binary-capable patch. The SSH account needs write access to the remote repository's worktree metadata. Both ends need Git 2.30 or newer. Make the local commit available on the server before submitting if it only exists locally.
+### Synchronize and run in a fixed remote directory
 
-```sh
-runrelay init --host build-box --name unit --git-worktree /srv/git/app \
-  --cwd services/api --command 'python -m pytest -q'
-runrelay doctor
-runrelay files unit
-runrelay run unit
+Set `remote_workspace` on an upload task to compare files, apply updates, and run in the same remote directory. Optionally set `remote_basis` to use a different reference directory. `remote_workspace` is a writable absolute Linux directory outside the project's RunRelay storage. The first run creates any missing directories on the path. `cwd` is relative to that directory and defaults to its root. For example, `serve` below always runs in `/srv/dev/app/services/api`.
+
+```json
+{
+  "project": "app",
+  "host": "gpu-lab",
+  "include": ["services/api/", "shared/"],
+  "tasks": {
+    "serve": {
+      "remote_workspace": "/srv/dev/app",
+      "cwd": "services/api",
+      "command": ["bash", "./start.sh"]
+    }
+  }
+}
 ```
 
-The patch captures the local working tree's staged and unstaged edits, deletions and new files Git does not ignore. New files explicitly added to the local index also travel with the patch. `runrelay files TASK` lists paths in the patch, including deletions. This mode uses the entire Git tree and skips rsync and `include`. Git submodules and nested repositories are unsupported. The original remote checkout can keep its branch and local edits. The per-run worktree stays at `<remote_root>/<project>/<run_id>/src` and `inspect` records the base commit, patch digest and file hashes. To discard the worktree, remove that path through `git -C /srv/git/app worktree remove --force <absolute-run-src>` once the run has finished.
+When initializing a project, pass `--remote-workspace PATH`. Add `--remote-basis PATH` to override the reference. Run `runrelay doctor serve` to confirm the working directory and the permissions to write or create it. A new submission prints both `Remote run directory` for logs and artifacts and `Remote task working directory` for the configured execution path. `runrelay log RUN_ID` shows the physical execution path as `Task working directory`.
 
-Set at most one of `remote_cwd`, `remote_basis` and `git_worktree` per task. A project can mix tasks that use different modes.
+RunRelay stages each submission separately, then uses rsync to apply content changes to the fixed directory. It removes previously synchronized files that are absent from the current file list. Build directories and caches outside that list persist. Keep caches out of `include` or Git-ignore untracked cache files. Logs, diagnostics, and artifacts remain under `remote_root/<project>/<run_id>`.
+
+RunRelay locks the physical workspace from the update through the end of the foreground command. Later tasks wait for the lock. The command should wait for any child processes that use the workspace. A sync failure exits with code 125. By default, the workspace is the reference. If it is missing, the first run creates it and syncs from an empty reference. A separate `remote_basis` directory must already exist. Reading the workspace as a reference waits for any running task to release the lock. Leave the lock and file list in `.runrelay-sync/` intact. Coordinate separately with commands that access the directory directly, including tasks using `remote_project_dir`.
 
 ## Runs and diagnostics
 
@@ -375,7 +387,7 @@ Set at most one of `remote_cwd`, `remote_basis` and `git_worktree` per task. A p
 | List submission requests saved on this client | `runrelay requests --json` |
 | Inspect uploaded file digests, task settings, status, and metrics | `runrelay inspect RUN_ID --json` |
 
-**Recovering after a disconnect.** Give an expensive run a request ID, for example `runrelay run bench --request-id gpu-check-42`. If the launch acknowledgement is lost, retry the same command with the same host, project, remote root and task to reconnect to the published run. If the upload never finished, the retry uploads from the current local working tree. Use a new request ID for an intentional new run. By default, RunRelay generates a request ID and writes it to stderr. The run ID is the first line of stdout. `wait --timeout` limits how long the client waits, so you can reconnect to the background task later.
+**Recovering after a disconnect.** Give an expensive run a request ID, for example `runrelay run bench --request-id gpu-check-42`. If the launch acknowledgement is lost, retry the same command with the same host, project, remote root and task to reconnect to the published run. If the upload never finished, the retry uploads from the current local working tree. Use a new request ID for an intentional new run. By default, RunRelay generates a request ID and writes it to stderr. The run ID is printed on stdout. After `start` or `run` confirms the submission, stderr shows the absolute remote run directory as `Remote run directory: HOST:/path/to/run`. `wait --timeout` limits how long the client waits, so you can reconnect to the background task later.
 
 **Results and logs.** A numeric `status` is the remote exit code. `result` returns that code. While `status` is `running` or `waiting_resources`, `result` returns 75. For `interrupted` or `unknown`, it returns 125 because the remote exit code is unconfirmed. On failure, `run` and `wait` print the log tail and local diagnostics path to stderr. The download includes `output.log` and `report.json`, plus metadata and the exit record when available.
 
@@ -391,9 +403,25 @@ Tasks can write additional logs to `$RUNRELAY_DIAGNOSTICS_DIR`. RunRelay downloa
 
 ## Downloading artifacts
 
-Since v0.1.008, tasks can publish reports, build outputs, and profiling traces to `$RUNRELAY_ARTIFACTS_DIR`. Each run gets its own directory. `run`, `wait`, and `fetch` retrieve diagnostics. Large artifacts transfer only when you request them with `artifacts get`.
+Since v0.1.008, tasks can publish reports, build outputs, and profiling traces to `$RUNRELAY_ARTIFACTS_DIR`. Each run gets its own directory. `run`, `wait`, and `fetch` retrieve diagnostics. Use `artifacts get` for individual artifacts or `run --artifacts-output` for outputs collected by the task configuration.
 
-To publish an existing `report.json`, write to a hidden temporary file and rename it when complete. An agent can then list finished files while the task is still running.
+Set `artifacts` in a `runrelay.json` task to collect outputs when its command exits. For example, this task keeps the paths of its report and traces relative to `benchmarks/`.
+
+```json
+{
+  "cwd": "benchmarks",
+  "command": ["bash", "./run.sh"],
+  "artifacts": ["results/summary.json", "traces/**/*.json.gz"]
+}
+```
+
+- Paths and globs are relative to the task's effective working directory. `*` matches within one path component and `**` can span directories. RunRelay collects regular files and skips hidden paths, symlinks, and files reached through symlinks. An unmatched pattern can leave the listing empty.
+- Collection also runs after task failure and preserves the command's exit code. Collection errors are recorded in the run log. Artifacts published explicitly by the task take precedence at matching paths.
+- For `remote_workspace` tasks, RunRelay collects only matches created or changed by the command. It records file state after synchronization and finishes collection before releasing the workspace lock.
+
+Use `runrelay run bench --artifacts-output ./downloads` to download configured artifacts after a successful or failed run. For example, `results/summary.json` goes to `./downloads/results/summary.json`. A failed download leaves other files eligible for transfer and preserves any different local file at the destination. A failed task keeps its exit code. If only the download fails, the CLI exits with code 1. Use `--output` for diagnostic bundles.
+
+To publish while the task is still running, write directly into `$RUNRELAY_ARTIFACTS_DIR`. Write to a hidden temporary file and rename it when complete.
 
 ```sh
 mkdir -p "$RUNRELAY_ARTIFACTS_DIR/reports"

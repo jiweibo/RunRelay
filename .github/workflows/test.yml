@@ -45,6 +45,8 @@ jobs:
           echo 'echo smoke' > scripts/smoke.sh
           "$cli" init --host loopback --project smoke --script scripts/smoke.sh
           test "$("$cli" files)" = scripts/smoke.sh
+      - name: Check macOS rsync transport quoting
+        run: python3 -m unittest discover -s tests -p test_source_modes.py -v
       - name: Prepare Linux wheels from macOS
         run: |
           python3 -m unittest discover -s tests -p 'test_wheelhouse.py' -v

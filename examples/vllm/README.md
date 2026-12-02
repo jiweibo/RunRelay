@@ -54,10 +54,10 @@ runrelay inspect "$candidate" --json
 runrelay compare "$baseline" "$candidate" --check
 ```
 
-在候选配置目录中，将 BASELINE_WORKTREE 设为基线工作树的绝对路径，两份配置都包含待测代码的上传清单时，可以使用同一项目配置分别提交五轮。若压测期间 SSH 断开，用同一实验 ID 和同一输入重试。查看 JSON 中每轮的原始吞吐、延迟以及总体中位数和 MAD。
+在候选配置目录中，将 BASELINE_CHECKOUT 设为基线工作树的绝对路径，两份配置都包含待测代码的上传清单时，可以使用同一项目配置分别提交五轮。若压测期间 SSH 断开，用同一实验 ID 和同一输入重试。查看 JSON 中每轮的原始吞吐、延迟以及总体中位数和 MAD。
 
 ```bash
-runrelay experiment bench --baseline "$BASELINE_WORKTREE/examples/vllm" --candidate . \
+runrelay experiment bench --baseline "$BASELINE_CHECKOUT/examples/vllm" --candidate . \
   --rounds 5 --experiment-id vllm-bench-01 --json --check
 ```
 

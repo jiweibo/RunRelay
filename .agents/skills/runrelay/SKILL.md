@@ -5,13 +5,13 @@ description: Use RunRelay to verify local code on a remote Linux host over SSH. 
 
 # RunRelay
 
-Use the client's shell in the project the user wants to test. RunRelay uploads selected Git working-tree files, including uncommitted changes. Tasks with `remote_cwd` run in the existing directory on the SSH host.
+Use the client's shell in the project the user wants to test. RunRelay uploads selected Git working-tree files, including uncommitted changes. Tasks with `remote_project_dir` run in the existing directory on the SSH host.
 
 ## Select the task and SSH host
 
 1. Run `runrelay --version`. If the CLI is missing from PATH, check `~/.local/bin/runrelay` or the user's configured installation directory.
 2. Read the configuration selected with `--config`, or read `runrelay.json` in the current directory. If neither an explicit path nor `runrelay.json` is present, read `.runrelay.json` in the same directory. Match the request to an actual key in `tasks`. Inspect its command, working directory, SSH host, virtual environment and include paths. If the request already contains a run ID, go directly to **Resume or diagnose**.
-3. If setup is part of the request and the project has no configuration, use its existing entry point. For example, given SSH alias `build-box` and project script `scripts/check.sh`, use `runrelay init --host build-box --name check --script scripts/check.sh --include src/`. Choose includes for the actual project. For a pre-existing server checkout, use `--remote-cwd /absolute/path --command COMMAND`. Obtain the SSH alias from project or user context.
+3. If setup is part of the request and the project has no configuration, use its existing entry point. For example, given SSH alias `build-box` and project script `scripts/check.sh`, use `runrelay init --host build-box --name check --script scripts/check.sh --include src/`. Choose includes for the actual project. For a pre-existing server checkout, use `--remote-project-dir /absolute/path --cwd RELATIVE_DIR --command COMMAND`. Obtain the SSH alias from project or user context.
 4. Before upload, run `runrelay files` and check that it includes the edited code, scripts and test inputs intended for that SSH host. Run `runrelay doctor` for the project preflight checks on first use, after configuration changes or when diagnosing transport problems. Keep any global options before the subcommand, e.g. `runrelay --config service/runrelay.json --host build-box doctor`. Reuse the same config, host and remote root for every command concerning that run.
 
 ## Project preflight checks
@@ -20,12 +20,12 @@ Use `runrelay doctor TASK` to check the selected task’s source mode, directori
 
 - Validates tasks and their settings. For upload tasks, it builds the file list from `include` and checks that the snapshot `cwd` contains selected files.
 - Checks the local SSH client, non-interactive login, and the remote Linux tools and `/proc` access used by the runner and diagnostics.
-- Runs local and remote rsync dry runs with `--from0` and `--copy-dest` for upload tasks. Checks access to `remote_cwd` and `remote_basis` when set. For `git_worktree`, checks that the remote repository contains the local `HEAD` commit.
+- Runs local and remote rsync dry runs with `--from0` and `--copy-dest` for upload tasks. Checks access to the working directory under `remote_project_dir` and to `remote_basis` and write or create access to `remote_workspace` when set.
 - Checks remote run storage and `.history` permissions, and whether `bin/python` is executable in each selected virtual environment. For tasks with named resources, it checks the resource registry and exclusive locking.
 
 ## Use an existing remote checkout
 
-Leave `remote_cwd` for tasks that run the server's existing files. To validate local changes, use an upload task with `include` and `cwd`. Set `remote_basis` to an absolute, stable remote reference directory when matching files can be copied there during rsync. Use `git_worktree` with an absolute Git repository path when the task needs Git metadata. The SSH host must already have the exact local `HEAD`. RunRelay creates a detached per-run worktree and applies the local patch, including unignored new files and deletions. Use `runrelay files TASK` to preview affected paths, and `runrelay doctor TASK` to verify the server has the commit. Check `inspect` for the base commit, patch digest and file inventory.
+Set `remote_project_dir` to the absolute source root to run existing files on the server. `cwd` is relative to the source root in every mode and defaults to `.`. To validate local changes, use an upload task with `include` and `cwd`. Set `remote_workspace` to compare files, sync local changes, and execute in a fixed writable remote directory under an exclusive lock. The first run creates the directory if needed. Set `remote_basis` to override the default reference with a different existing directory. With only `remote_basis`, the task runs in an isolated snapshot. Keep build caches outside the selected source list and let the task wait for child processes using the workspace. Logs and artifacts remain under `remote_root`. Use `remote_project_dir` on its own to run existing files on the server. Use `runrelay files TASK` to preview the upload list and `runrelay doctor TASK` to check the selected mode and paths.
 
 ## Install Python dependencies offline
 
@@ -79,6 +79,8 @@ Use the same project, SSH host and remote root to run `runrelay compare BASELINE
 For repeated performance validation, choose the two local Git source directories and use `runrelay experiment TASK --baseline BASE_DIR --candidate CANDIDATE_DIR --rounds 5 --experiment-id KEY --json --check`. Use the candidate project configuration for both arms. Keep the same inputs and experiment ID across disconnects. Report each metric's raw observations, median and median absolute deviation, and cite the relevant run IDs. An inconclusive result can reflect measurements on both sides of the threshold or different workload conditions.
 
 ## Retrieve a remote artifact
+
+For outputs a task already writes, declare relative paths or globs in the task’s `artifacts` array. Pass `runrelay run TASK --artifacts-output DIRECTORY` to download those collected files after the task finishes, including on failure. The paths are relative to the task working directory. RunRelay collects on success or failure, preserves the task exit code, and collects only new or changed files for `remote_workspace` tasks.
 
 Use `runrelay artifacts list RUN_ID --json` on the original SSH host to see the published names, byte sizes and SHA-256 digests. An empty list means this run has no published files. For a profile, read the small hotspot summary first, then select the trace named in the relevant section.
 

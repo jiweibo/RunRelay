@@ -267,29 +267,61 @@ def task_resources(spec):
     return {"resources": names, "resource_wait": wait} if names else {}
 
 
-def task_remote_cwd(spec):
-    if not isinstance(spec, dict) or "remote_cwd" not in spec:
+def task_remote_project_dir(spec):
+    if not isinstance(spec, dict) or "remote_project_dir" not in spec:
         return None
-    path = spec["remote_cwd"]
+    path = spec["remote_project_dir"]
     if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
-        raise ValueError("remote_cwd must be an absolute Linux path")
-    if "cwd" in spec:
-        raise ValueError("cwd and remote_cwd cannot be combined")
+        raise ValueError("remote_project_dir must be an absolute Linux path")
     return path
 
 
-def task_source_options(spec):
-    if not isinstance(spec, dict):
-        return None, None
-    for key in ("remote_basis", "git_worktree"):
-        if key in spec:
-            path = spec[key]
-            if not isinstance(path, str) or not path.startswith("/") or any(ord(ch) < 32 for ch in path):
-                raise ValueError(f"{key} must be an absolute Linux path without control characters")
-    basis, repo = spec.get("remote_basis"), spec.get("git_worktree")
-    if sum(key in spec for key in ("remote_cwd", "remote_basis", "git_worktree")) > 1:
-        raise ValueError("Choose only one of remote_cwd, remote_basis and git_worktree per task")
-    return basis, repo
+def task_remote_basis(spec, workspace=None):
+    if not isinstance(spec, dict) or "remote_basis" not in spec:
+        return workspace
+    path = spec["remote_basis"]
+    if not isinstance(path, str) or not path.startswith("/") or any(ord(ch) < 32 for ch in path):
+        raise ValueError("remote_basis must be an absolute Linux path without control characters")
+    if "remote_project_dir" in spec:
+        raise ValueError("remote_project_dir and remote_basis cannot be combined")
+    return path
+
+
+def task_remote_workspace(spec):
+    if not isinstance(spec, dict) or "remote_workspace" not in spec:
+        return None
+    path = spec["remote_workspace"]
+    if (not isinstance(path, str) or not path.startswith("/") or
+            PurePosixPath(path) in (PurePosixPath("/"), PurePosixPath("//")) or any(ord(ch) < 32 for ch in path)):
+        raise ValueError("remote_workspace must be an absolute Linux directory other than /")
+    if "remote_project_dir" in spec:
+        raise ValueError("remote_project_dir and remote_workspace cannot be combined")
+    return path
+
+
+def task_cwd(spec, name):
+    cwd = spec.get("cwd", ".") if isinstance(spec, dict) else "."
+    if not isinstance(cwd, str) or not cwd or "\0" in cwd:
+        raise ValueError(f"Task {name}: invalid cwd")
+    directory = PurePosixPath(cwd)
+    if directory.is_absolute() or ".." in directory.parts:
+        raise ValueError(f"Task {name}: cwd must be relative to the source root and cannot contain '..'")
+    return directory
+
+
+def task_artifacts(spec):
+    patterns = spec.get("artifacts", [])
+    if not isinstance(patterns, list):
+        raise ValueError("artifacts must be a list of relative paths or glob patterns")
+    paths = []
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern or "\0" in pattern:
+            raise ValueError("artifacts entries must be nonempty relative paths or glob patterns")
+        path = PurePosixPath(pattern)
+        if path.is_absolute() or not path.parts or any(part.startswith(".") for part in path.parts):
+            raise ValueError(f"Invalid artifacts pattern {pattern!r}. Use a relative path without hidden or parent components.")
+        paths.append(path.as_posix())
+    return paths
 
 
 def task_command(tasks, name, files, exports, env_keys=()):
@@ -300,11 +332,12 @@ def task_command(tasks, name, files, exports, env_keys=()):
         spec = {"command": spec}
     if not isinstance(spec, dict):
         raise ValueError(f"Task {name}: expected a shell command or task object")
-    unknown = spec.keys() - {"command", "cwd", "remote_cwd", "remote_basis", "git_worktree",
-                             "env", "venv", "deps", "resources", "resource_wait"}
+    unknown = spec.keys() - {"command", "cwd", "remote_project_dir", "remote_basis", "remote_workspace",
+                             "env", "venv", "deps", "resources", "resource_wait", "artifacts"}
     if unknown:
         raise ValueError(f"Task {name}: unknown fields: {', '.join(sorted(unknown))}")
     task_resources(spec)
+    task_artifacts(spec)
     command = spec.get("command")
     if isinstance(command, list):
         if (not command or not all(isinstance(arg, str) and "\0" not in arg for arg in command)
@@ -314,14 +347,10 @@ def task_command(tasks, name, files, exports, env_keys=()):
         command = "command -- " + shlex.join(command)
     if not isinstance(command, str) or not command.strip() or "\0" in command:
         raise ValueError(f"Task {name}: expected a nonempty command")
-    remote_cwd = task_remote_cwd(spec)
-    _, worktree = task_source_options(spec)
-    cwd = spec.get("cwd", ".")
-    if not isinstance(cwd, str) or not cwd or "\0" in cwd:
-        raise ValueError(f"Task {name}: invalid cwd")
-    directory = Path(cwd)
-    if directory.is_absolute() or ".." in directory.parts:
-        raise ValueError(f"Task {name}: cwd must be relative to the project snapshot")
+    remote_project_dir = task_remote_project_dir(spec)
+    task_remote_basis(spec)
+    workspace = task_remote_workspace(spec)
+    directory = task_cwd(spec, name)
     lines = [*exports, *env_exports(spec.get("env", {}), None)]
     setup = task_vendor_setup(spec.get("deps", {}))
     if setup:
@@ -334,16 +363,20 @@ def task_command(tasks, name, files, exports, env_keys=()):
                    f"command -p mv -- {dest}/environment.tmp {dest}/environment.bin || exit 125")
         if not setup:
             lines.append(capture)
-    if remote_cwd is not None:
-        lines.append("cd -- " + shlex.quote(remote_cwd) + " || exit 125")
-    elif directory != Path("."):
+    if remote_project_dir is None and directory != PurePosixPath("."):
         prefix = os.fsencode(directory.as_posix() + "/")
-        if worktree is None and not any(entry.startswith(prefix) for entry in files.split(b"\0")):
-            raise ValueError(f"Task {name}: no uploaded files in cwd {cwd!r}; check include")
+        if not any(entry.startswith(prefix) for entry in files.split(b"\0")):
+            raise ValueError(f"Task {name}: no uploaded files in cwd {str(directory)!r}. Check include.")
+    source_root = remote_project_dir or workspace
+    if source_root is not None:
+        lines.append("cd -- " + shlex.quote(str(PurePosixPath(source_root) / directory)) + " || exit 125")
+    elif directory != PurePosixPath("."):
         lines.append("cd -- " + shlex.quote("./" + directory.as_posix()) + " || exit 125")
     lines.extend(setup)
     if setup and env_keys:
         lines.append(capture)
+    if workspace is not None:
+        lines.append('printf "Task working directory: %s\\n" "$(pwd -P)"')
     return "\n".join([*lines, command])
 
 
@@ -351,15 +384,11 @@ def init_project(args, path):
     if path.exists():
         raise ValueError(f"Configuration already exists: {path}")
     root = path.parent
-    if args.remote_cwd is None:
+    if args.remote_project_dir is None:
         subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
                        stdout=subprocess.DEVNULL, check=True)
     elif args.script is not None or args.include:
-        raise ValueError("init --remote-cwd requires --command and does not take --script or --include")
-    if args.git_worktree is not None:
-        if args.include:
-            raise ValueError("init --git-worktree uses the whole Git working tree and does not take --include")
-        local_git_head(root)
+        raise ValueError("init --remote-project-dir requires --command and does not take --script or --include")
     host = safe_name(args.host)
     project = safe_name(args.project or root.name)
     includes = list(args.include)
@@ -371,19 +400,20 @@ def init_project(args, path):
         rel = script.relative_to(root).as_posix()
         if not script.is_file():
             raise ValueError(f"Script not found: {script}")
-        if args.git_worktree is None:
-            includes.append(":(literal)" + rel)
+        includes.append(":(literal)" + rel)
         command = ["bash", "--", os.path.relpath(script, root / cwd)]
-    if not includes and args.remote_cwd is None and args.git_worktree is None:
+    if not includes and args.remote_project_dir is None:
         raise ValueError("init --command requires --include for the files to upload")
     files = manifest(root, includes) if includes else b""
-    if args.script is not None and args.git_worktree is None and os.fsencode(rel) not in files.split(b"\0"):
+    if args.script is not None and os.fsencode(rel) not in files.split(b"\0"):
         raise ValueError(f"Script is outside the Git manifest: {rel}")
-    directory = {"remote_cwd": args.remote_cwd} if args.remote_cwd is not None else {"cwd": cwd}
-    tasks = {name: {"command": command, **directory, "env": dict(item.split("=", 1) for item in args.env)}}
-    for field in ("remote_basis", "git_worktree"):
-        if getattr(args, field) is not None:
-            tasks[name][field] = getattr(args, field)
+    tasks = {name: {"command": command, "cwd": cwd, "env": dict(item.split("=", 1) for item in args.env)}}
+    if args.remote_project_dir is not None:
+        tasks[name]["remote_project_dir"] = args.remote_project_dir
+    if args.remote_basis is not None:
+        tasks[name]["remote_basis"] = args.remote_basis
+    if args.remote_workspace is not None:
+        tasks[name]["remote_workspace"] = args.remote_workspace
     if args.resource:
         tasks[name]["resources"] = args.resource
     if args.resource_wait is not None:
@@ -580,6 +610,13 @@ export LC_ALL=C TZ=UTC0
 umask 077
 cd -P -- "$1"
 action=$2
+if [[ $action == configured ]]; then
+    index=.configured-artifacts
+    if [[ ! -e $index && ! -L $index ]]; then exit 0; fi
+    [[ -f $index && ! -L $index ]] || { echo "Artifact collection index unavailable" >&2; exit 1; }
+    cat -- "$index"
+    exit 0
+fi
 root=$PWD/artifacts
 if [[ $action == list && ! -e artifacts && ! -L artifacts ]]; then exit 0; fi
 [[ ! -L artifacts && -d artifacts ]] || { echo "Artifact directory unavailable" >&2; exit 1; }
@@ -773,6 +810,25 @@ def get_artifact(project, rid, name, output=None, expected_sha256=None):
             if client.poll() is None:
                 client.kill()
     return root.joinpath(*parts)
+
+
+def download_configured_artifacts(project, rid, output):
+    try:
+        command = bash_command(ARTIFACT_SCRIPT, project.run_dir(rid), "configured")
+        data = ssh(project.host, command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).stdout
+        names = [os.fsdecode(name) for (name,) in nul_fields(data, 1, "artifact collection index")]
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Could not read the collected artifacts for {rid}: {error}", file=sys.stderr)
+        return False
+    complete = True
+    for name in names:
+        try:
+            path = get_artifact(project, rid, name, output)
+            print(f"Artifact: {path}", file=sys.stderr)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"Could not download artifact {name!r} from {rid}: {error}", file=sys.stderr)
+            complete = False
+    return complete
 
 
 @contextmanager
@@ -1017,6 +1073,176 @@ exec 7>&-
         print("No RunRelay resources held in this registry.")
 
 
+WORKSPACE_LOCK = r'''
+rr_resolve_workspace() {
+    local project=$1
+    rr_workspace=$(realpath -m -- "$rr_workspace") || return
+    if [[ $rr_workspace == / || $rr_workspace == "$project" || $rr_workspace == "$project/"* || $project == "$rr_workspace/"* ]]; then
+        echo "remote_workspace must be separate from RunRelay project storage: $rr_workspace" >&2
+        return 1
+    fi
+}
+
+rr_resolve_reference() {
+    reference=$(realpath -m -- "$1") || return
+    if [[ -d $1 ]]; then
+        (cd -- "$1")
+    elif [[ $reference != "$rr_workspace" || -e $reference ]]; then
+        echo "Missing remote_basis: $1" >&2
+        return 1
+    fi
+}
+
+rr_lock_workspace() {
+    rr_resolve_workspace "$1" || return
+    mkdir -p -- "$rr_workspace" || return
+    rr_sync_state=$rr_workspace/.runrelay-sync
+    [[ ! -L $rr_sync_state ]] && mkdir -p -- "$rr_sync_state" || return
+    [[ ! -L $rr_sync_state/lock && ( ! -e $rr_sync_state/lock || -f $rr_sync_state/lock ) ]] || return 1
+    exec 6>>"$rr_sync_state/lock" && flock "$2" 6
+}
+'''
+
+
+WORKSPACE_SYNC = WORKSPACE_LOCK + r'''
+rr_remove_synced_file() {
+    local parent=$rr_workspace tail=$1
+    case /$tail/ in
+        *'//'*|*'/../'*|*'/./'*|/.runrelay-sync/*) return 1 ;;
+    esac
+    while [[ $tail == */* ]]; do
+        parent+=/${tail%%/*}
+        [[ -d $parent && ! -L $parent ]] || return 0
+        tail=${tail#*/}
+    done
+    if [[ -f $parent/$tail || -L $parent/$tail ]]; then rm -- "$parent/$tail" || return; fi
+}
+
+rr_sync_workspace() {
+    local project managed candidate path
+    project=$(cd .. && pwd -P) || return
+    echo "Waiting for remote workspace lock: $rr_workspace"
+    rr_lock_workspace "$project" -x || return
+    if [[ -e src/.runrelay-sync || -L src/.runrelay-sync ]]; then
+        echo "The uploaded source cannot contain the reserved .runrelay-sync path" >&2
+        return 1
+    fi
+    managed=$rr_sync_state/managed
+    [[ ! -L $managed && ( ! -e $managed || -f $managed ) ]] || return 1
+    [[ -e $managed ]] || touch -- "$managed" || return
+    (set -o pipefail; cd src && find . \( -type f -o -type l \) -printf '%P\0' | LC_ALL=C sort -z) >workspace.files || return
+    LC_ALL=C comm -z -23 "$managed" workspace.files >workspace.removed || return
+
+    # Journal the union so failed updates can be reconciled by the next run.
+    candidate=$(mktemp -- "$rr_sync_state/managed.XXXXXXXX") || return
+    if ! LC_ALL=C sort -zu "$managed" workspace.files >"$candidate" || ! mv -T -- "$candidate" "$managed"; then
+        rm -f -- "$candidate"
+        return 1
+    fi
+    while IFS= read -r -d '' path; do
+        rr_remove_synced_file "$path" || return
+    done <workspace.removed
+    # Changed files need fresh mtimes so incremental builds notice them.
+    rsync -ac --no-times --from0 --files-from="$PWD/workspace.files" -- src/ "$rr_workspace/" || return
+    candidate=$(mktemp -- "$rr_sync_state/managed.XXXXXXXX") || return
+    if ! cat workspace.files >"$candidate" || ! mv -T -- "$candidate" "$managed"; then
+        rm -f -- "$candidate"
+        return 1
+    fi
+    echo "Synced remote workspace: $rr_workspace"
+}
+'''
+
+
+ARTIFACT_COLLECTION = r'''
+rr_open_artifact() {
+    local path=$1 resolved
+    case /$path/ in */.*|*//*) return 1;; esac
+    [[ -f $path && ! -L $path ]] || return 1
+    IFS= read -r -d '' resolved < <(realpath -ez -- "$path") || return
+    [[ $resolved == "${PWD%/}/$path" ]] || return 1
+    exec 5<"$path" || return
+    IFS= read -r -d '' resolved < <(readlink -z -- /proc/self/fd/5) || return
+    [[ $resolved == "${PWD%/}/$path" && -f /proc/self/fd/5 ]]
+}
+
+rr_artifact_stamp() {
+    stat -Lc '%s:%d:%i:%y:%z' -- /proc/self/fd/5
+}
+
+rr_scan_artifacts() (
+    local pattern path stamp IFS=
+    set -o pipefail
+    cd -P -- "$rr_artifact_cwd" || exit 1
+    unset GLOBIGNORE
+    shopt -s globstar nullglob
+    shopt -u dotglob failglob nocaseglob
+    for pattern in "${rr_artifact_patterns[@]}"; do
+        for path in $pattern; do
+            rr_open_artifact "$path" || continue
+            stamp=$(rr_artifact_stamp) || exit 1
+            printf '%s\t%s\0' "$stamp" "$path" || exit 1
+        done
+    done | LC_ALL=C sort -zu
+)
+
+rr_publish_artifact() (
+    local stamp=$1 path=$2 parent=$RUNRELAY_ARTIFACTS_DIR tail=$2 temp
+    [[ -d $parent && ! -L $parent ]] && rr_open_artifact "$path" || exit 1
+    while [[ $tail == */* ]]; do
+        parent+=/${tail%%/*}
+        [[ ! -L $parent ]] && { [[ -d $parent ]] || mkdir -- "$parent"; } || exit 1
+        tail=${tail#*/}
+    done
+    # An artifact explicitly published by the task takes precedence.
+    if [[ -f $parent/$tail && ! -L $parent/$tail ]]; then exit 0; fi
+    temp=$(mktemp -- "$parent/.collect.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$temp"' EXIT
+    cp --reflink=auto -- /proc/self/fd/5 "$temp" && [[ $(rr_artifact_stamp) == "$stamp" ]] &&
+        ln -T -- "$temp" "$parent/$tail"
+)
+
+rr_collect_artifacts() (
+    local entry path failed=0
+    rr_scan_artifacts >"$rr_artifact_records/after" || exit 1
+    LC_ALL=C comm -z -13 "$rr_artifact_records/before" "$rr_artifact_records/after" >"$rr_artifact_records/changed" || exit 1
+    : >"$rr_artifact_records/published" || exit 1
+    cd -P -- "$rr_artifact_cwd" || exit 1
+    while IFS= read -r -d '' entry; do
+        path=${entry#*$'\t'}
+        if rr_publish_artifact "${entry%%$'\t'*}" "$path"; then
+            printf '%s\0' "$path" >>"$rr_artifact_records/published" || exit 1
+        else
+            printf 'Could not collect artifact %q\n' "$path" >&2
+            failed=1
+        fi
+    done <"$rr_artifact_records/changed"
+    mv -T -- "$rr_artifact_records/published" "${RUNRELAY_ARTIFACTS_DIR%/*}/.configured-artifacts" || exit 1
+    exit "$failed"
+)
+
+rr_run_with_artifacts() {
+    local rc can_collect=false
+    local rr_artifact_records
+    if rr_artifact_records=$(mktemp -d -- "${RUNRELAY_ARTIFACTS_DIR%/*}/.collect.XXXXXXXX"); then
+        if [[ -n ${rr_workspace:-} ]]; then
+            rr_scan_artifacts >"$rr_artifact_records/before" && can_collect=true
+        else
+            : >"$rr_artifact_records/before" && can_collect=true
+        fi
+    fi
+    if ! $can_collect; then echo "Could not prepare automatic artifact collection" >&2; fi
+    bash -c "$runrelay_command"
+    rc=$?
+    if $can_collect && ! rr_collect_artifacts; then
+        echo "Automatic artifact collection did not complete" >&2
+    fi
+    if [[ -n $rr_artifact_records ]]; then rm -rf -- "$rr_artifact_records"; fi
+    return "$rc"
+}
+'''
+
+
 WORKER = 'cd -- "$(dirname -- "$0")" || exit 125\nmkdir -- claimed 2>/dev/null || exit 125\n' + RUNNER_ID + r'''
 entry=../.history/${PWD##*/}
 if ! { mkdir -- "$entry" && { printf '%s\n' "$1" && cat metadata.json; } >"$entry/record.tmp" &&
@@ -1034,10 +1260,23 @@ fi
 export RUNRELAY_DIAGNOSTICS_DIR="$PWD/diagnostics"
 export RUNRELAY_ARTIFACTS_DIR="$PWD/artifacts"
 if (( rc == 0 )); then
-    (mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" "$RUNRELAY_ARTIFACTS_DIR" && cd src && bash -c "$runrelay_command")
-    rc=$?
+    if [[ -n ${rr_workspace:-} ]] && ! rr_sync_workspace; then
+        echo "Remote workspace sync failed: $rr_workspace" >&2
+        rc=125
+    else
+        (
+            mkdir -- "$RUNRELAY_DIAGNOSTICS_DIR" "$RUNRELAY_ARTIFACTS_DIR" && cd src || exit 125
+            if declare -F rr_run_with_artifacts >/dev/null; then
+                rr_run_with_artifacts
+            else
+                bash -c "$runrelay_command"
+            fi
+        )
+        rc=$?
+    fi
 fi
 # Closing (instead of unlocking) also protects foreground children if the worker dies.
+if [[ -n ${rr_workspace:-} ]]; then exec 6>&-; fi
 if (( ${#rr_resources[@]} )); then exec 8>&-; fi
 # Commit the authoritative result before caching it in history. If the worker
 # stops between these writes, both history and wait can still use the exit file.
@@ -1075,12 +1314,6 @@ else
 fi
 
 start_worker() {
-    if [[ -f $rid/git-repo && ! -f $rid/worktree-ready ]]; then
-        # Publishing moves the staging directory. Repair the linked worktree
-        # before launching, including when recovering a disconnected submission.
-        git -C "$(<"$rid/git-repo")" worktree repair "$(pwd -P)/$rid/src" >&2
-        : >"$rid/worktree-ready"
-    fi
     # A lost SSH connection can leave two wrappers racing up to the mkdir in
     # WORKER. Only the wrapper that acquired that durable claim can run user code.
     : >"$entry/published"
@@ -1099,24 +1332,18 @@ if [[ -d $rid ]]; then
     [[ $(<"$rid/request-id") == "$key" ]] || { echo "Mismatched published run" >&2; exit 1; }
     start_worker
     printf 'EXISTING %s %s\n' "$rid" "$(cd -- "$rid" && runner_state)"
+    (cd -- "$rid" && pwd -P)
     exit 0
 fi
 [[ ! -e $entry/published ]] || { echo "Published run $rid was removed; use a new request ID" >&2; exit 1; }
 scan_history prune
 # The lock excludes other live control sessions. Old directories are private
 # staging areas from interrupted attempts, never a source for a new launch.
-clean_stage() {
-    local directory=$1
-    if [[ -f $directory/git-repo && ! -L $directory/git-repo ]]; then
-        git -C "$(<"$directory/git-repo")" worktree remove --force "$(pwd -P)/$directory/src" >&2 || true
-    fi
-    rm -rf -- "$directory"
-}
 for old in "$entry"/upload.*; do
-    if [[ ${old##*/} =~ ^upload\.[A-Za-z0-9]{8}$ && -d $old && ! -L $old ]]; then clean_stage "$old"; fi
+    if [[ ${old##*/} =~ ^upload\.[A-Za-z0-9]{8}$ && -d $old && ! -L $old ]]; then rm -rf -- "$old"; fi
 done
 stage=$(mktemp -d -- "$entry/upload.XXXXXXXX")
-trap 'clean_stage "$stage"' EXIT
+trap 'rm -rf -- "$stage"' EXIT
 mkdir -- "$stage/src"
 basis=-
 if [[ -f latest ]]; then read -r basis <latest; fi
@@ -1126,32 +1353,8 @@ IFS= read -r checksum
 [[ $checksum =~ ^[0-9a-f]{64}$ ]]
 cat >"$stage/payload"
 printf '%s  %s\n' "$checksum" "$stage/payload" | sha256sum --check --status
-{
-    IFS= read -r receipt && IFS= read -r metadata && IFS= read -r repo &&
-    IFS= read -r commit && IFS= read -r patch_size
-    [[ $patch_size =~ ^[0-9]+$ ]]
-    if [[ -n $repo ]]; then
-        head -c "$patch_size" >"$stage/local.patch"
-    fi
-    cat >"$stage/runner"
-} <"$stage/payload"
+{ IFS= read -r receipt && IFS= read -r metadata && cat >"$stage/runner"; } <"$stage/payload"
 rm -- "$stage/payload"
-if [[ -n $repo ]]; then
-    src="$(pwd -P)/$stage/src"
-    [[ $repo == /* && $commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
-    if ! git -C "$repo" cat-file -e "$commit^{commit}"; then
-        echo "The remote Git repository $repo does not have local HEAD $commit. Make the commit available there and retry." >&2
-        printf 'SOURCE_FAILED %s\n' "$rid"
-        exit 1
-    fi
-    printf '%s\n' "$repo" >"$stage/git-repo"
-    if ! git -C "$repo" -c core.hooksPath=/dev/null worktree add --detach "$src" "$commit" >&2 ||
-       { [[ -s $stage/local.patch ]] && ! git -C "$src" apply --whitespace=nowarn <"$stage/local.patch" >&2; }; then
-        printf 'SOURCE_FAILED %s\n' "$rid"
-        exit 1
-    fi
-    rm -- "$stage/local.patch"
-fi
 (
     cd -- "$stage/src"
     find . -path ./.git -prune -o -type f -exec sha256sum -z -- {} + >../hashes.bin
@@ -1161,12 +1364,13 @@ printf '%s\n' "$receipt" >"$stage/receipt.json"
 printf '%s\n' "$metadata" >"$stage/metadata.json"
 printf '%s\n' "$key" >"$stage/request-id"
 mv -T -- "$stage" "$rid"
-if [[ -z $repo && -s $rid/entries.bin ]]; then
+if [[ -s $rid/entries.bin ]]; then
     printf '%s\n' "$rid" >"$rid/latest.tmp"
     mv -- "$rid/latest.tmp" latest
 fi
 start_worker
 printf 'STARTED %s\n' "$rid"
+(cd -- "$rid" && pwd -P)
 '''
 
 
@@ -1198,8 +1402,27 @@ class TaskInput:
     files: bytes
     command: str
     receipt: dict
-    patch: bytes = b""
-    changed_files: bytes = b""
+
+
+def report_run_directory(host, path):
+    if not path.startswith(b"/") or not path.endswith(b"\n"):
+        raise ValueError(f"Invalid remote run directory from {host}")
+    print(f"Remote run directory: {host}:{os.fsdecode(path[:-1])}", file=sys.stderr, flush=True)
+
+
+def rsync_upload_options(remote_command, reference, basis):
+    options = ["--copy-dest=../../../../" + basis + "/src"] if valid_id(basis) else []
+    if sys.platform == "darwin":
+        version = subprocess.run(["rsync", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if version.stdout.startswith(b"openrsync:"):
+            # openrsync tokenizes --rsync-path before handing it to SSH. Preserve the
+            # actual shell quoting, including the script passed to bash -c.
+            remote_command = shlex.quote(remote_command)
+            if reference is not None:
+                reference = shlex.quote(reference)
+    if reference is not None:
+        options.append("--copy-dest=" + reference)
+    return [*options, "--rsync-path", remote_command]
 
 
 def submit(project, task_name, key, load_input, id_output, experiment=None):
@@ -1228,9 +1451,11 @@ def submit(project, task_name, key, load_input, id_output, experiment=None):
             print(rid, file=id_output, flush=True)
             if len(fields) == 3 and fields[0] == "EXISTING":
                 state = validate_state(fields[2])
+                path = client.stdout.read()
                 if client.wait():
                     raise ValueError(f"Lost response for request {key}; retry with --request-id {key}")
                 print(f"Existing run {rid}, state {state}", file=sys.stderr)
+                report_run_directory(project.host, path)
                 return rid
             if (len(fields) != 4 or fields[0] != "UPLOAD" or
                     not re.fullmatch(r"upload\.[A-Za-z0-9]{8}", fields[2])):
@@ -1240,33 +1465,59 @@ def submit(project, task_name, key, load_input, id_output, experiment=None):
             if source.files:
                 stage = f".requests/{key}/{fields[2]}/src/"
                 basis = fields[3]
-                extra = ["--copy-dest=../../../../" + basis + "/src"] if valid_id(basis) else []
                 remote_rsync = f"cd {shlex.quote(project.directory)} && exec rsync"
                 reference = source.receipt.get("remote_basis")
                 if reference is not None:
-                    extra.append("--copy-dest=" + reference)
                     diagnostic = shlex.quote("Missing remote_basis: " + reference)
                     remote_rsync = (f"test -d {shlex.quote(reference)} || {{ echo {diagnostic} >&2; exit 1; }}; "
                                     + remote_rsync)
+                workspace = source.receipt.get("remote_workspace")
+                if workspace is not None:
+                    remote_rsync = bash_command(WORKSPACE_LOCK + r'''
+set -e
+cd -- "$1"
+project=$(pwd -P)
+rr_workspace=$3
+rr_resolve_workspace "$project"
+rr_resolve_reference "$2"
+shift 3
+if [[ $reference == "$rr_workspace" || $reference == "$rr_workspace/"* || $rr_workspace == "$reference/"* ]]; then
+    umask 077
+    rr_lock_workspace "$project" -s
+fi
+rsync "$@"
+exec 6>&-
+''', project.directory, reference, workspace)
                 with submission_step(f"Source upload; retry with --request-id {key}", project.host, rid):
-                    subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *extra, "--rsync-path", remote_rsync,
+                    options = rsync_upload_options(remote_rsync, reference, basis)
+                    subprocess.run(["rsync", "-azc", "--from0", "--files-from=-", *options,
                                     "-e", "ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=15 -oServerAliveCountMax=3",
                                     "./", f"{project.host}:{stage}"], cwd=source.root, input=source.files, check=True)
             metadata = {**record, "run_id": rid, "submitted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                         "client_version": VERSION, "history_retention_seconds": project.retention}
             setup, allocation = resource_wrapper(project, rid, task_name, key, source.receipt)
             metadata.update(allocation)
+            workspace = source.receipt.get("remote_workspace")
+            if workspace is not None:
+                setup += "rr_workspace=" + shlex.quote(workspace) + "\n" + WORKSPACE_SYNC
+            patterns = source.receipt.get("artifacts")
+            if patterns:
+                root = source.receipt.get("remote_project_dir") or workspace or "."
+                cwd = PurePosixPath(root) / source.receipt["cwd"]
+                path = str(cwd) if cwd.is_absolute() else "./" + str(cwd)
+                setup += "rr_artifact_cwd=" + shlex.quote(path) + "\n"
+                setup += "rr_artifact_patterns=(" + shlex.join(patterns) + ")\n" + ARTIFACT_COLLECTION
             wrapper = setup + f"set -- {project.retention}\nrunrelay_command=" + shlex.quote(source.command) + "\n" + WORKER
-            repo = source.receipt.get("git_worktree", "")
-            commit = source.receipt["git_commit"] if repo else ""
-            header = [json.dumps(source.receipt), json.dumps(metadata), repo, commit, str(len(source.patch)), ""]
-            payload = "\n".join(header).encode() + source.patch + wrapper.encode()
+            payload = (json.dumps(source.receipt) + "\n" + json.dumps(metadata) + "\n" + wrapper).encode()
             wire = hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload
             reply, _ = client.communicate(wire)
-            if reply == f"SOURCE_FAILED {rid}\n".encode():
-                raise ValueError(f"Could not prepare the Git worktree for {rid}; see the remote error and retry with --request-id {key}")
-            if client.returncode or reply != f"STARTED {rid}\n".encode():
+            header, _, path = reply.partition(b"\n")
+            if client.returncode or header != f"STARTED {rid}".encode():
                 raise ValueError(f"Launch acknowledgement lost for {rid}; retry with --request-id {key}")
+            report_run_directory(project.host, path)
+            if workspace is not None:
+                working_directory = PurePosixPath(workspace) / source.receipt["cwd"]
+                print(f"Remote task working directory: {project.host}:{working_directory}", file=sys.stderr, flush=True)
             return rid
         finally:
             if client.poll() is None:
@@ -1332,28 +1583,24 @@ def preflight_status(label):
         print(f"[PASS] {label}", flush=True)
 
 
-def display_preflight_task(project, name, spec, direct, basis, repo, venv):
+def display_preflight_task(project, name, direct, basis, workspace, venv, cwd):
     print(f"Task {name}")
     if direct is not None:
-        print("  Source mode: remote_cwd (existing remote directory)")
-        directory = direct
+        print("  Source mode: remote_project_dir (existing remote directory)")
+        print(f"  Remote project directory: {json.dumps(direct, ensure_ascii=False)}")
+        directory = str(PurePosixPath(direct) / cwd)
     else:
-        if repo is not None:
-            print("  Source mode: git_worktree (Git patch)")
-            print(f"  Remote repository: {json.dumps(repo, ensure_ascii=False)}")
-        else:
-            print("  Source mode: rsync snapshot")
-            if basis is not None:
-                print(f"  Remote reference directory: {json.dumps(basis, ensure_ascii=False)}")
-        cwd = spec.get("cwd", ".") if isinstance(spec, dict) else "."
-        src = f"{project.directory}/<run_id>/src"
-        directory = src if cwd == "." else f"{src}/{cwd}"
+        print("  Source mode: rsync to fixed remote workspace" if workspace else "  Source mode: rsync snapshot")
+        if basis is not None:
+            print(f"  Remote reference directory: {json.dumps(basis, ensure_ascii=False)}")
+        src = workspace if workspace else f"{project.directory}/<run_id>/src"
+        directory = src if cwd == PurePosixPath(".") else f"{src}/{cwd}"
     print(f"  Remote working directory: {json.dumps(directory, ensure_ascii=False)}")
     print(f"  Virtual environment: {json.dumps(venv, ensure_ascii=False) if venv is not None else 'none'}",
           flush=True)
 
 
-def check_remote_capabilities(project, venvs, needs_resources=False, *, upload=True, remote_dirs=(), worktrees=()):
+def check_remote_capabilities(project, venvs, needs_resources=False, *, upload=True, remote_dirs=(), workspaces=()):
     host = project.host
     with preflight_status("Local SSH client"):
         if not shutil.which("ssh"):
@@ -1394,10 +1641,25 @@ def check_remote_capabilities(project, venvs, needs_resources=False, *, upload=T
                        '--from0/--copy-dest dry run. Install a compatible rsync on the SSH login PATH." >&2; exit 1; }'))
     checks.extend((f"Remote directory {json.dumps(path, ensure_ascii=False)}", bash_command('cd -- "$1"', path))
                   for path in remote_dirs)
-    checks.extend((f"Remote Git commit {commit} in {json.dumps(repo, ensure_ascii=False)}",
-                   bash_command('git -C "$1" cat-file -e "$2^{commit}" || '
-                                '{ printf "Remote Git repository %s lacks local HEAD %s\\n" "$1" "$2" >&2; exit 1; }',
-                                repo, commit)) for repo, commit in worktrees)
+    checks.extend((f"Writable or creatable remote workspace {json.dumps(path, ensure_ascii=False)}", bash_command(WORKSPACE_LOCK + r'''
+project=$(realpath -m -- "$2") || exit 1
+rr_workspace=$1
+rr_resolve_workspace "$project" || exit 1
+rr_resolve_reference "$3" || exit 1
+ancestor=$rr_workspace
+while [[ ! -e $ancestor && ! -L $ancestor ]]; do ancestor=$(dirname -- "$ancestor"); done
+[[ -d $ancestor && -w $ancestor && -x $ancestor ]] || {
+    echo "Cannot create or write remote_workspace: $rr_workspace (check $ancestor)" >&2
+    exit 1
+}
+state=$rr_workspace/.runrelay-sync
+[[ ! -L $state ]] || exit 1
+if [[ -e $state ]]; then
+    [[ -d $state && -w $state && -x $state && ! -L $state/lock && ! -L $state/managed &&
+       ( ! -e $state/lock || ( -f $state/lock && -w $state/lock ) ) &&
+       ( ! -e $state/managed || ( -f $state/managed && -r $state/managed ) ) ]] || exit 1
+fi
+''', path, project.directory, basis)) for path, basis in workspaces)
     # Probe the storage path before applying task-specific environment variables.
     checks.append(("Remote run storage and history", bash_command(r'''
 set -eu
@@ -1482,22 +1744,23 @@ def receipt_settings(cfg):
     return {"schema_version": 1, "env_keys": sorted(keys), "metric_rules": metric_rules(cfg)}
 
 
-def run_receipt(settings, root, spec, host, venv, base_commit=None):
+def run_receipt(settings, root, spec, host, venv):
     if isinstance(spec, str):
         spec = {"command": spec}
     receipt = {**settings, "git_commit": None, "command": spec["command"],
                "cwd": str(PurePosixPath(spec.get("cwd", "."))), "host": host, "venv": venv}
-    remote_cwd = task_remote_cwd(spec)
-    if remote_cwd is not None:
-        receipt.update(cwd=remote_cwd, remote_cwd=remote_cwd)
-    elif base_commit is not None:
-        receipt["git_commit"] = base_commit
+    remote_project_dir = task_remote_project_dir(spec)
+    if remote_project_dir is not None:
+        receipt["remote_project_dir"] = remote_project_dir
     else:
         # HEAD describes the checkout. The inventory independently identifies uploaded bytes.
         head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root,
                               stdout=subprocess.PIPE, check=False, text=True)
         receipt["git_commit"] = head.stdout.strip() or None
     receipt.update(task_resources(spec))
+    patterns = task_artifacts(spec)
+    if patterns:
+        receipt["artifacts"] = patterns
     if spec.get("deps"):
         receipt["deps"] = spec["deps"]
     return receipt
@@ -1620,7 +1883,7 @@ def inspect_run(project, rid):
                 raise ValueError("Incomplete environment receipt")
             environment = {key: os.fsdecode(value) if flag else None
                            for key, (flag, value) in zip(keys, values)}
-        snapshot.update(files=files, snapshot_sha256=None if "remote_cwd" in snapshot else snapshot_digest(files),
+        snapshot.update(files=files, snapshot_sha256=None if "remote_project_dir" in snapshot else snapshot_digest(files),
                         environment=environment, inspect_env=keys)
     try:
         metrics, conditions, error = parse_metrics(receipt_block(stream))
@@ -1664,7 +1927,7 @@ def compare_runs(base, candidate):
     if a is None or b is None:
         reasons.append("A run has no pre-launch receipt")
     else:
-        if "remote_cwd" in a or "remote_cwd" in b:
+        if "remote_project_dir" in a or "remote_project_dir" in b:
             reasons.append("An existing remote directory has no source snapshot")
         else:
             files = file_changes(a["files"], b["files"])
@@ -1680,6 +1943,9 @@ def compare_runs(base, candidate):
         if a.get("resource_dir") != b.get("resource_dir"):
             changes["resource_dir"] = {"baseline": a.get("resource_dir"), "candidate": b.get("resource_dir")}
             reasons.append("Resource registries differ")
+        if a.get("remote_workspace") != b.get("remote_workspace"):
+            changes["remote_workspace"] = {"baseline": a.get("remote_workspace"), "candidate": b.get("remote_workspace")}
+            reasons.append("Remote workspaces differ")
         if a.get("deps", {}) != b.get("deps", {}):
             changes["deps"] = {"baseline": a.get("deps", {}), "candidate": b.get("deps", {})}
             reasons.append("Dependency bundles differ")
@@ -1732,9 +1998,12 @@ def display_inspection(run):
     else:
         for key in ("git_commit", "host", "venv", "cwd", "command", "environment", "snapshot_sha256"):
             print(f"{key}: {json.dumps(receipt[key])}")
-        for key in ("remote_basis", "git_worktree", "git_patch_sha256"):
-            if key in receipt:
-                print(f"{key}: {json.dumps(receipt[key])}")
+        if "remote_basis" in receipt:
+            print(f"remote_basis: {json.dumps(receipt['remote_basis'])}")
+        if "remote_workspace" in receipt:
+            print(f"remote_workspace: {json.dumps(receipt['remote_workspace'])}")
+        if "remote_project_dir" in receipt:
+            print(f"remote_project_dir: {json.dumps(receipt['remote_project_dir'])}")
         if receipt.get("resources"):
             print(f"Resources: {', '.join(receipt['resources'])} (wait {receipt['resource_wait']}s)")
         if receipt.get("deps"):
@@ -1776,78 +2045,30 @@ def task_venv(cfg, spec):
     return spec.get("venv", cfg.get("venv")) if isinstance(spec, dict) else cfg.get("venv")
 
 
-def local_git_head(root):
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=root)[:-1]
-
-    toplevel = Path(os.fsdecode(git("rev-parse", "--show-toplevel"))).resolve()
-    if toplevel != root:
-        raise ValueError("git_worktree requires the project configuration at the local Git repository root")
-    return git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii")
-
-
-def git_worktree_patch(root, base):
-    def git(*args, env=None, input=None):
-        return subprocess.check_output(["git", *args], cwd=root, env=env, input=input)
-
-    # Keep both the temporary index and generated blobs outside the local repository.
-    objects_path = Path(os.fsdecode(git("rev-parse", "--git-path", "objects")[:-1]))
-    objects = (root / objects_path).resolve()
-    if "\n" in str(objects):
-        raise ValueError("git_worktree does not support a newline in the Git object directory path")
-    if any(row.startswith(b"160000 ") for row in git("ls-tree", "-rz", base).split(b"\0")):
-        raise ValueError("git_worktree does not support Git submodules")
-    with tempfile.TemporaryDirectory(prefix="runrelay-git-") as tmp:
-        scratch = Path(tmp)
-        (scratch / "objects/info").mkdir(parents=True)
-        (scratch / "objects/info/alternates").write_bytes(os.fsencode(objects) + b"\n")
-        env = {**os.environ, "GIT_INDEX_FILE": str(scratch / "index"),
-               "GIT_OBJECT_DIRECTORY": str(scratch / "objects")}
-        git("read-tree", base, env=env)
-        git("-c", "core.fileMode=true", "add", "-A", "--", ".", env=env)
-        # Include explicitly staged new paths even if an ignore rule matches them.
-        additions = git("diff", "--cached", "--no-renames", "--diff-filter=A", "--name-only", "-z", base, "--")
-        present = [path for path in additions.split(b"\0") if path and os.path.lexists(root / os.fsdecode(path))]
-        if present:
-            git("--literal-pathspecs", "-c", "core.fileMode=true", "add", "-f", "--pathspec-from-file=-",
-                "--pathspec-file-nul", env=env, input=b"\0".join(present) + b"\0")
-        if any(row.startswith(b"160000 ") for row in git("ls-files", "--stage", "-z", env=env).split(b"\0")):
-            raise ValueError("git_worktree does not support Git submodules or nested repositories")
-        diff = ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--color=never")
-        patch = git(*diff, "--binary", "--full-index", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", base, "--", env=env)
-        changed = git(*diff, "--name-only", "-z", base, "--", env=env)
-    return patch, changed
-
-
 def load_task(cfg, root, project, task):
     tasks = cfg.get("tasks")
     if not isinstance(tasks, dict) or task not in tasks:
         raise ValueError(f"Unknown task: {task}")
     spec = tasks[task]
-    basis, repo = task_source_options(spec)
-    files = b"" if repo is not None or task_remote_cwd(spec) is not None else project_files(cfg, root)
+    workspace = task_remote_workspace(spec)
+    basis = task_remote_basis(spec, workspace)
+    files = b"" if task_remote_project_dir(spec) is not None else project_files(cfg, root)
     settings = receipt_settings(cfg)
     venv = task_venv(cfg, spec)
     exports = env_exports(cfg.get("env", {}), venv)
     command = task_command(tasks, task, files, exports, settings["env_keys"])
-    base = local_git_head(root) if repo is not None else None
-    receipt = run_receipt(settings, root, spec, project.host, venv, base)
-    patch, changed = b"", b""
-    if repo is not None:
-        patch, changed = git_worktree_patch(root, base)
-        receipt.update(git_worktree=repo, git_patch_sha256=hashlib.sha256(patch).hexdigest())
+    receipt = run_receipt(settings, root, spec, project.host, venv)
     if basis is not None:
         receipt["remote_basis"] = basis
+    if workspace is not None:
+        receipt["remote_workspace"] = workspace
     if receipt.get("resources") and project.resource_dir:
         receipt["resource_dir"] = project.resource_dir
-    return TaskInput(root, files, command, receipt, patch, changed)
+    return TaskInput(root, files, command, receipt)
 
 
 def freeze_source(source, directory):
     """Copy the selected working-tree files once, preserving symlink destinations."""
-    if "git_worktree" in source.receipt:
-        # load_task has already captured the immutable base commit and patch.
-        return source, source.receipt["git_patch_sha256"]
     directory.mkdir()
     files = {}
     for raw in source.files[:-1].split(b"\0"):
@@ -1954,7 +2175,7 @@ def summarize_rounds(experiment_id, count, rounds):
 
 def run_experiment(args, cfg, root, project):
     tasks = cfg.get("tasks")
-    if isinstance(tasks, dict) and task_remote_cwd(tasks.get(args.task)) is not None:
+    if isinstance(tasks, dict) and task_remote_project_dir(tasks.get(args.task)) is not None:
         raise ValueError("experiment requires local snapshots for its baseline and candidate")
     key = new_id() if args.experiment_id is None else args.experiment_id
     intent = state_path(project, "experiments", key)
@@ -2827,12 +3048,11 @@ def main():
     init.add_argument("--resource-wait", type=int, help="seconds to wait for all resources (default: 0)")
     init.add_argument("--name", default="test", help="task name (default: test)")
     init.add_argument("--include", action="append", default=[], help="additional Git pathspec")
-    workdir = init.add_mutually_exclusive_group()
-    workdir.add_argument("--cwd", help="working directory in the uploaded project (default: .)")
-    workdir.add_argument("--remote-cwd", help="absolute working directory on the SSH host, without a source upload")
+    init.add_argument("--cwd", help="working directory relative to the source root (default: .)")
     source = init.add_mutually_exclusive_group()
-    source.add_argument("--remote-basis", help="absolute remote reference directory for rsync")
-    source.add_argument("--git-worktree", help="absolute remote Git repository path for an isolated worktree")
+    source.add_argument("--remote-project-dir", help="absolute source root on the SSH host, without a source upload")
+    source.add_argument("--remote-basis", help="override the remote reference directory for rsync")
+    init.add_argument("--remote-workspace", help="fixed remote directory for synchronization and execution (also the default rsync reference)")
     init.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                       help="literal task environment variable")
     doctor = subs.add_parser(
@@ -2844,8 +3064,8 @@ def main():
   - Local SSH client, non-interactive SSH login and required remote Linux tools and /proc access.
   - Local and remote rsync compatibility for uploads (--from0 and --copy-dest).
   - Remote run storage and history directory permissions.
-  - Access to configured remote_cwd and remote_basis directories.
-  - For git_worktree, whether the remote repository has the local HEAD commit.
+  - Access to the working directory under remote_project_dir and to remote_basis directories.
+  - Whether configured remote_workspace directories can be created or written.
   - Whether each selected virtual environment has an executable bin/python.
   - Resource registry access and exclusive locking when tasks declare named resources.""",
     )
@@ -2884,7 +3104,7 @@ def main():
         report.add_argument("--json", action="store_true", help="print a machine-readable report")
     requests = subs.add_parser("requests", help="list locally saved request IDs for this host and project")
     requests.add_argument("--json", action="store_true")
-    files = subs.add_parser("files", help="list files selected for upload or paths changed for a Git worktree task")
+    files = subs.add_parser("files", help="list files selected for upload")
     files.add_argument("task", nargs="?")
     start = subs.add_parser("start")
     start.add_argument("task")
@@ -2896,6 +3116,8 @@ def main():
         sub.add_argument(argument)
         if action == "run":
             sub.add_argument("--request-id", help="reuse the same submission on retry")
+            sub.add_argument("--artifacts-output", type=Path, metavar="DIR",
+                             help="download collected task artifacts to DIR after the run")
         sub.add_argument("--output", type=Path, help="parent directory for local diagnostic bundles")
         if action != "fetch":
             sub.add_argument("--timeout", type=int, metavar="SECONDS", help="limit local polling time")
@@ -3012,12 +3234,17 @@ def main():
         rid = submit(project, args.task, args.request_id,
                      lambda: load_task(cfg, root, project, args.task), sys.stdout)
         if args.action == "run":
-            sys.exit(wait_for_task(project, rid, args.output, args.timeout))
+            code = wait_for_task(project, rid, args.output, args.timeout)
+            if args.artifacts_output is not None:
+                complete = download_configured_artifacts(project, rid, args.artifacts_output)
+                if not complete and code == 0:
+                    code = 1
+            sys.exit(code)
         return
     if args.action in ("files", "doctor"):
         if args.action == "files" and args.task is not None:
             source = load_task(cfg, root, project, args.task)
-            for entry in (source.files or source.changed_files).split(b"\0")[:-1]:
+            for entry in source.files.split(b"\0")[:-1]:
                 print(os.fsdecode(entry))
             return
         tasks = cfg.get("tasks")
@@ -3026,19 +3253,24 @@ def main():
                 raise ValueError(f"Unknown task: {args.task}")
             tasks = {args.task: tasks[args.task]}
         checking = args.action == "doctor"
-        directories, repos = set(), set()
+        directories, workspaces = set(), set()
         with preflight_status("Source selection") if checking else nullcontext():
             upload = not isinstance(tasks, dict) or not tasks
             if isinstance(tasks, dict):
                 for task_name, spec in tasks.items():
-                    direct = task_remote_cwd(spec)
-                    basis, repo = task_source_options(spec)
-                    upload |= direct is None and repo is None
-                    directories.update(path for path in (direct, basis) if path is not None)
-                    if repo is not None:
-                        repos.add(repo)
+                    direct = task_remote_project_dir(spec)
+                    workspace = task_remote_workspace(spec)
+                    basis = task_remote_basis(spec, workspace)
+                    upload |= direct is None
+                    if workspace is not None:
+                        workspaces.add((workspace, basis))
+                    elif basis is not None:
+                        directories.add(basis)
                     if checking:
-                        display_preflight_task(project, task_name, spec, direct, basis, repo, task_venv(cfg, spec))
+                        cwd = task_cwd(spec, task_name)
+                        if direct is not None:
+                            directories.add(str(PurePosixPath(direct) / cwd))
+                        display_preflight_task(project, task_name, direct, basis, workspace, task_venv(cfg, spec), cwd)
             files = project_files(cfg, root) if upload else b""
         if args.action == "files":
             for entry in files.split(b"\0")[:-1]:
@@ -3055,12 +3287,8 @@ def main():
                 if venv is not None:
                     venvs.add(venv)
         needs_resources = any(isinstance(spec, dict) and spec.get("resources") for spec in tasks.values())
-        base = None
-        if repos:
-            with preflight_status("Local Git HEAD"):
-                base = local_git_head(root)
         check_remote_capabilities(project, sorted(venvs), needs_resources, upload=upload,
-                                  remote_dirs=sorted(directories), worktrees=[(repo, base) for repo in sorted(repos)])
+                                  remote_dirs=sorted(directories), workspaces=sorted(workspaces))
         count = files.count(b"\0")
         task_label = f", task {args.task}" if args.task is not None else ""
         print(f"OK: {project.host}, {project.directory}, {count} files, history {project.retention}s{task_label}")

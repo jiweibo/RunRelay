@@ -98,6 +98,12 @@ class InitTests(unittest.TestCase):
         self.assertEqual(spec["resources"], ["gpu0", "port:18901"])
         self.assertEqual(spec["resource_wait"], 30)
 
+    def test_init_accepts_remote_workspace_without_reference(self):
+        self.cli("init", "--host", "lab", "--script", "build.sh", "--remote-workspace", "/srv/relay/app")
+        spec = json.loads((self.repo / "runrelay.json").read_text())["tasks"]["test"]
+        self.assertEqual(spec["remote_workspace"], "/srv/relay/app")
+        self.assertNotIn("remote_basis", spec)
+
     def test_named_task_and_standalone_install(self):
         # An installation containing only the CLI can configure general tasks.
         installed = self.bin / "runrelay"

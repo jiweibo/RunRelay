@@ -109,11 +109,11 @@ runrelay run smoke
 
 首次运行项目，或更改主机、任务或运行环境后，可用 `runrelay doctor` 检查全部任务。用 `runrelay doctor unit` 时，源码方式、目录、虚拟环境和资源配置只检查 `unit` 任务。两种用法都会检查 SSH、远端工具和运行存储。在终端用 `runrelay doctor --help` 查看检查清单。
 
-报告会列出每个选中任务的源码方式、远端工作目录和实际使用的虚拟环境。对 rsync 快照和 Git worktree，路径里的 `<run_id>` 表示正式启动时分配的运行 ID。每个实际执行的检查标为 `[PASS]` 或 `[FAIL]`，有检查失败时命令返回退出码 1。
+报告会列出每个选中任务的源码方式、远端工作目录和实际使用的虚拟环境。对 rsync 快照，路径里的 `<run_id>` 表示正式启动时分配的运行 ID。每个实际执行的检查标为 `[PASS]` 或 `[FAIL]`，有检查失败时命令返回退出码 1。
 
 - **项目配置**。校验命令、工作目录和环境变量等任务配置。对上传任务，按 `include` 生成源码清单，并检查指定的 `cwd` 下是否有选中的文件。
 - **SSH 与 Linux 工具**。检查本地 SSH 客户端并尝试非交互登录。在远端检查执行任务、记录结果和取回诊断所需的 Bash、GNU 工具、`flock` 和 `/proc` 访问权限。
-- **源码准备**。对上传任务，在两端用 `--from0` 和 `--copy-dest` 试跑 rsync。对 `remote_cwd` 和 `remote_basis`，检查远端目录能否进入。对 `git_worktree`，检查远端仓库是否已有本地 `HEAD` 对应的提交。
+- **源码准备**。对上传任务，在两端用 `--from0` 和 `--copy-dest` 试跑 rsync。检查 `remote_project_dir` 下实际的工作目录以及 `remote_basis` 参考目录能否进入。对 `remote_workspace`，还检查写入或创建权限。
 - **存储与任务环境**。检查远端运行存储和 `.history` 目录的权限，以及任务选用的虚拟环境中的 `bin/python` 是否可执行。如果任务声明了命名资源，还会检查资源登记目录能否访问，以及独占锁是否有效。
 
 ## 项目配置
@@ -145,7 +145,7 @@ runrelay run smoke
 | --- | --- |
 | `project`、`host` | 远端存储按项目名区分。`host` 指定 SSH 主机别名。 |
 | `include` | 相对于配置目录的 Git pathspec，选择已跟踪文件和未被 Git 忽略的新增文件。`runrelay files` 预览本次上传范围。 |
-| `tasks` | 字符串命令交给 Bash，`command` 数组逐项传递字面参数。`cwd` 相对于上传快照，默认为快照根目录。也可以用 `remote_cwd` 指定服务器上的已有目录。任务应等待子工作完成并返回实际退出码。 |
+| `tasks` | 字符串命令交给 Bash，`command` 数组逐项传递字面参数。`cwd` 相对于源码根目录，默认为 `.`。源码根目录可以是上传快照、固定同步目录 `remote_workspace`，或服务器上的已有目录 `remote_project_dir`。任务应等待子工作完成并返回实际退出码。 |
 | `env`、`venv` | 顶层配置是项目默认值。任务可以覆盖单个 `env` 变量，也可以用 Linux 绝对路径指定自己的 `venv`。任务设为 `venv: null` 时跳过虚拟环境配置。RunRelay 先把选中环境的 `bin` 加到 `PATH` 前面，再应用任务级 `env`。 |
 | `remote_root`、`history_retention` | 在项目顶层设置。默认根目录为 `~/.runrelay`，默认完成历史保留 `1h`，也接受正整数秒数或 `30m`、`7d` 等时长。 |
 | `inspect_env`、`metrics` | 按名单记录环境变量，并定义性能指标的单位、方向和容忍度。命令和选中变量会明文保存，请勿将凭据写入其中。 |
@@ -313,11 +313,11 @@ runrelay deps install ../rust-bundle --sha256 "$rust_id" --json
 
 ## 复用远端已有仓库
 
-用 `remote_cwd` 指定 SSH 主机上的已有目录。可以在客户端任意目录生成配置，再检查并运行任务。
+用 `remote_project_dir` 指定 SSH 主机上已有的源码根目录。可以在客户端任意目录生成配置，再检查并运行任务。
 
 ```sh
 runrelay init --host build-box --project app-on-server --name unit \
-  --remote-cwd /srv/git/app --command 'python -m pytest -q tests'
+  --remote-project-dir /srv/git/app --cwd services/api --command 'python -m pytest -q tests'
 runrelay doctor
 runrelay run unit
 ```
@@ -326,18 +326,19 @@ runrelay run unit
 
 ```json
 "unit": {
-  "remote_cwd": "/srv/git/app",
+  "remote_project_dir": "/srv/git/app",
+  "cwd": "services/api",
   "command": ["python", "-m", "pytest", "-q", "tests"]
 }
 ```
 
-`remote_cwd` 接受 Linux 绝对路径。RunRelay 跳过源码上传，任务直接读取远端目录当前的内容，包括服务器上的未提交改动。每次运行仍有独立的运行 ID，日志、诊断和产物保存在 `remote_root` 下。同一项目也可以保留使用 `include` 上传源码、通过 `cwd` 进入快照内子目录的任务。
+`remote_project_dir` 接受 Linux 绝对路径。上例在 `/srv/git/app/services/api` 运行，直接使用服务器上的现有文件，包括服务器上的未提交改动。省略 `cwd` 时从 `/srv/git/app` 运行。RunRelay 跳过源码上传，每次运行仍有独立的运行 ID，日志、诊断和产物保存在 `remote_root` 下。
 
-`inspect` 会记录远端路径。共享目录可能在两次运行之间变化，因此 `compare` 会将此类比较标为 `inconclusive`。`experiment` 需要使用源码快照的任务。
+`inspect` 会记录远端源码根目录和相对的 `cwd`。共享目录可能在两次运行之间变化，因此 `compare` 会将此类比较标为 `inconclusive`。`experiment` 需要使用源码快照的任务。
 
 ### 用远端目录减少源码上传
 
-在上传任务里设置 `remote_basis`，首次运行也能利用远端已有文件。参考目录可以是 Git 检出，也可以是与本地项目布局相同的普通目录。rsync 比较内容并在服务器上复制相同的文件。本地 `include` 仍决定新快照包含哪些文件，`cwd` 相对于新快照。参考目录在传输期间应保持稳定。服务器上已有 RunRelay 上传快照时，也会检查最近一次快照。
+上传任务只设置 `remote_basis` 时，rsync 会参考该目录，每次仍从独立源码快照运行。参考目录可以是 Git 检出，也可以是与本地项目布局相同的普通目录。rsync 比较内容并在服务器上复制相同的文件。本地 `include` 仍决定新快照包含哪些文件，`cwd` 相对于新快照。参考目录在传输期间应保持稳定。服务器上已有 RunRelay 上传快照时，也会检查最近一次快照。
 
 ```sh
 runrelay init --host build-box --name unit --remote-basis /srv/git/app \
@@ -345,21 +346,32 @@ runrelay init --host build-box --name unit --remote-basis /srv/git/app \
 runrelay run unit
 ```
 
-### 用 Git worktree 验证本地改动
+直接运行远端已有代码时，使用 `remote_project_dir`，同一项目可以混用这些模式。
 
-任务需要 Git 元数据，或希望只传 Git 补丁时，用 `git_worktree` 指向远端仓库。项目配置应位于本地 Git 仓库根目录。RunRelay 用本地 `HEAD` 的精确提交创建独立的 detached worktree，再传输并应用能包含二进制改动的补丁。SSH 账号需要能写入远端仓库的 worktree 元数据，两端需要 Git 2.30 或以上。如果提交只在本地存在，先让该提交在远端仓库可用。
+### 在固定远端目录同步并执行
 
-```sh
-runrelay init --host build-box --name unit --git-worktree /srv/git/app \
-  --cwd services/api --command 'python -m pytest -q'
-runrelay doctor
-runrelay files unit
-runrelay run unit
+给上传任务配置 `remote_workspace`，RunRelay 默认在同一个远端目录比对、同步并执行。需要使用另一个比对目录时，再配置 `remote_basis`。`remote_workspace` 是可写的 Linux 绝对路径，需与 RunRelay 的运行记录目录分开。路径不存在时，首次运行会自动创建缺失的目录。`cwd` 相对于这个固定目录，省略时从目录根启动。例如下面的 `serve` 会始终在 `/srv/dev/app/services/api` 执行。
+
+```json
+{
+  "project": "app",
+  "host": "gpu-lab",
+  "include": ["services/api/", "shared/"],
+  "tasks": {
+    "serve": {
+      "remote_workspace": "/srv/dev/app",
+      "cwd": "services/api",
+      "command": ["bash", "./start.sh"]
+    }
+  }
+}
 ```
 
-补丁包含暂存和未暂存的最终文件内容、删除，以及未忽略的新文件。显式加入本地索引的新文件也会进入补丁。`runrelay files TASK` 列出补丁涉及的路径，包括删除项。这个模式以整个 Git 工作树为范围，跳过 `include` 和 rsync，暂不支持子模块和嵌套仓库。原远端检出的分支和未提交改动保留。每次运行的 worktree 位于 `<remote_root>/<project>/<run_id>/src`，`inspect` 会记录基准提交、补丁摘要和文件哈希。运行结束后，可以用 `git -C /srv/git/app worktree remove --force <本次运行的绝对src路径>` 清理该 worktree。
+创建任务时也可用 `runrelay init --remote-workspace PATH`，也可以加 `--remote-basis PATH` 覆盖比对目录。提交前用 `runrelay doctor serve` 确认固定执行路径及其写入或创建权限。新提交会分别打印 `Remote run directory`（日志和产物目录）和 `Remote task working directory`（任务配置的执行路径）。`runrelay log RUN_ID` 中的 `Task working directory` 会显示解析符号链接后的实际路径。
 
-同一任务最多设置 `remote_cwd`、`remote_basis`、`git_worktree` 中的一项，同一项目可以混用这些模式。
+每次提交先生成独立源码快照，再用 rsync 按内容把变动应用到固定目录。RunRelay 会移除上次同步、本次清单中已消失的文件，保留清单以外的构建目录和缓存。把缓存目录排除在 `include` 之外，或用 Git 忽略规则排除未跟踪的缓存文件。日志、诊断和产物仍保存在 `remote_root/<项目名>/<运行 ID>`。
+
+同一个物理目录使用同一把远端文件锁。任务从应用同步到前台命令结束一直持锁，后续任务等待释放。命令应等待使用该目录的子进程完成。同步失败时任务退出 125。默认以固定目录本身作为比对目录。目录不存在时，首次运行会创建它，并从空目录开始同步。另行指定的 `remote_basis` 需要事先存在。读取固定目录中的参考文件时，会等待正在执行的任务释放锁。`.runrelay-sync/` 保存锁和同步清单，请勿改动。通过 `remote_project_dir` 或手动命令操作这个目录时，也需要和这些任务自行串行。
 
 ## 运行与诊断
 
@@ -373,7 +385,7 @@ runrelay run unit
 | 查询本机保存的提交请求 | `runrelay requests --json` |
 | 查看本次上传的文件摘要、任务设置、状态和指标 | `runrelay inspect RUN_ID --json` |
 
-**网络中断。** 发起昂贵任务前，可以指定 `runrelay run bench --request-id gpu-check-42`。启动确认丢失后，用同一 SSH 主机、项目、远端存储根目录和任务重试原命令，会接回已发布的运行。上传尚未完成时，重试会从当前本地工作树重新上传。主动开启另一轮测试时使用新请求 ID。普通提交会自动生成请求 ID，写入标准错误，运行 ID 输出到标准输出首行。`wait --timeout` 限制本机的等待时长，后台任务可以稍后接回。
+**网络中断。** 发起昂贵任务前，可以指定 `runrelay run bench --request-id gpu-check-42`。启动确认丢失后，用同一 SSH 主机、项目、远端存储根目录和任务重试原命令，会接回已发布的运行。上传尚未完成时，重试会从当前本地工作树重新上传。主动开启另一轮测试时使用新请求 ID。普通提交会自动生成请求 ID，写入标准错误，运行 ID 输出到标准输出。`start` 或 `run` 确认提交后，会在本地标准错误打印 `Remote run directory: 主机:/远端绝对路径`。`wait --timeout` 限制本机的等待时长，后台任务可以稍后接回。
 
 **结果与日志。** `status` 输出数字时，该数字是远端退出码，`result` 返回相同退出码；执行中输出 `running`，等待命名资源时输出 `waiting_resources`，两种状态下 `result` 都返回 75。输出 `interrupted` 或 `unknown` 表示没有确认的退出码，`result` 返回 125。`run` 和 `wait` 在任务失败后把日志尾部及本地路径写到标准错误。下载包含 `output.log` 和 `report.json`，并在可用时包含元数据和退出记录。项目日志可写入 `$RUNRELAY_DIAGNOSTICS_DIR`；下载按文件名顺序选择顶层最多 12 个符合命名规则的普通文件，文件名须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，每个保留末尾最多 1 MiB。大文件的原始和下载大小可在 `report.json` 中核对。
 
@@ -389,9 +401,25 @@ runrelay run unit
 
 ## 按需下载产物
 
-从 v0.1.008 开始，远端任务可将报告、构建产物或 profile trace 发布到 `$RUNRELAY_ARTIFACTS_DIR`。每次运行都有独立的目录。`run`、`wait` 和 `fetch` 继续按原规则取回诊断，大产物仅在执行 `artifacts get` 时传输。
+从 v0.1.008 开始，远端任务可将报告、构建产物或 profile trace 发布到 `$RUNRELAY_ARTIFACTS_DIR`。每次运行都有独立的目录。`run`、`wait` 和 `fetch` 继续按原规则取回诊断。产物可以手动下载，也可以用 `run --artifacts-output` 下载任务配置指定的产物。
 
-例如，任务已生成 `report.json` 时，可以这样发布。用点开头的临时文件写完再重命名，Agent 在任务运行期间也能列出已完成的文件。
+在 `runrelay.json` 的任务条目里设置 `artifacts`，即可在任务结束后自动收集。例如，以下任务会把报告和 trace 收进本次运行的产物目录，并保留相对于 `benchmarks/` 的目录结构。
+
+```json
+{
+  "cwd": "benchmarks",
+  "command": ["bash", "./run.sh"],
+  "artifacts": ["results/summary.json", "traces/**/*.json.gz"]
+}
+```
+
+- 路径和 glob 都以任务实际工作目录为基准。`*` 匹配一层，`**` 可以跨多层目录。只收集普通文件，跳过隐藏路径、符号链接及经符号链接访问的文件。没有匹配项时产物清单可以为空。
+- 任务失败后也会收集，`run` 和 `wait` 保留任务原始退出码。收集错误会写入运行日志。任务脚本已手动发布的同名产物优先。
+- 使用 `remote_workspace` 时，只收集命令执行期间新增或改动的匹配文件。RunRelay 在同步后、执行前记录原有文件的状态，在释放工作目录锁前完成收集。
+
+要在任务结束后立即下载配置收集到的产物，运行 `runrelay run bench --artifacts-output ./downloads`。例如，`results/summary.json` 会保存为 `./downloads/results/summary.json`。成功和失败的任务都会尝试下载。单个文件下载失败时继续处理其余产物，已有的不同内容不会被覆盖。任务失败时保留原退出码。任务成功但下载失败时，CLI 返回 1。`--output` 仍用于诊断包。
+
+需要在任务还在运行时发布产物，可以直接写入 `$RUNRELAY_ARTIFACTS_DIR`。例如，先写隐藏临时文件，写完再重命名。
 
 ```sh
 mkdir -p "$RUNRELAY_ARTIFACTS_DIR/reports"

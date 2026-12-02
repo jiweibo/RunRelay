@@ -90,25 +90,22 @@ if read -r unused; then exit 1; fi
         self.executable(venv / "bin", "python", "exit 0")
         self.config["venv"] = str(self.root / "missing venv")
         self.config["tasks"].update({
-            "unit": {"remote_cwd": str(self.remote), "venv": str(venv), "command": "true"},
-            "worktree": {"git_worktree": str(self.root / "missing repo"), "command": "true"},
-            "remote": {"remote_cwd": str(self.root / "missing checkout"), "command": "true"},
+            "unit": {"remote_project_dir": str(self.remote), "venv": str(venv), "command": "true"},
+            "remote": {"remote_project_dir": str(self.root / "missing checkout"), "command": "true"},
         })
         result = self.doctor("unit")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("task unit", result.stdout)
-        self.assertIn("Source mode: remote_cwd", result.stdout)
+        self.assertIn("Source mode: remote_project_dir", result.stdout)
         self.assertIn(f'Remote working directory: "{self.remote}"', result.stdout)
         self.assertIn(f'Virtual environment: "{venv}"', result.stdout)
         self.assertIn(f'[PASS] Remote directory "{self.remote}"', result.stdout)
         self.assertIn(f'[PASS] Virtual environment "{venv}"', result.stdout)
         self.assertNotIn("rsync", result.stdout)
         self.assertIn("Local rsync failed", self.doctor("test").stderr)
-        subprocess.run(["git", "-c", "user.name=RunRelay Test", "-c", "user.email=test@example.invalid",
-                        "commit", "--allow-empty", "-qm", "base"], cwd=self.root, check=True)
         self.assertIn("Local rsync failed", self.doctor().stderr)
         (venv / "bin/python").unlink()
-        self.config["tasks"]["unit"]["remote_cwd"] = str(self.root / "missing checkout")
+        self.config["tasks"]["unit"]["remote_project_dir"] = str(self.root / "missing checkout")
         failed = self.doctor("unit")
         self.assertEqual(failed.returncode, 1)
         self.assertIn('[FAIL] Remote directory "', failed.stdout)
@@ -132,6 +129,15 @@ if read -r unused; then exit 1; fi
         self.assertIn(f'Remote reference directory: "{basis}"', result.stdout)
         self.assertIn('Remote working directory: "./.runrelay/demo/<run_id>/src"', result.stdout)
         self.assertIn(f'[PASS] Remote directory "{basis}"', result.stdout)
+
+    def test_remote_source_modes_cannot_be_combined(self):
+        for field in ("remote_basis", "remote_workspace"):
+            with self.subTest(field=field):
+                self.config["tasks"]["test"] = {"remote_project_dir": str(self.remote), field: str(self.remote),
+                                                 "command": "true"}
+                result = self.doctor("test")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"remote_project_dir and {field} cannot be combined", result.stderr)
 
 
 if __name__ == "__main__":
