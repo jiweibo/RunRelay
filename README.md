@@ -8,7 +8,7 @@ Edit code on macOS or Linux and run it on the Linux server that has your GPU, da
 
 Each run gets an ID and its own source directory, so you can test uncommitted changes. The server can use dependencies, models, and data already on the private network. RunRelay needs no remote daemon. A task can be as small as a Bash script or as involved as starting a model server, benchmarking it, and analyzing a trace. [vLLM and Perfetto example (Chinese)](examples/vllm/README.md)
 
-[Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Project configuration](#project-configuration) · [Shared GPUs and named resources](#shared-gpus-and-named-resources) · [Offline Python dependencies](#offline-python-dependencies) · [Offline Go and Rust builds](#offline-go-and-rust-builds) · [Existing remote checkouts](#existing-remote-checkouts) · [Runs and diagnostics](#runs-and-diagnostics) · [Downloading artifacts](#downloading-artifacts) · [Performance experiments](#performance-experiments) · [Codex and Pi](#codex-and-pi) · [Contributing](#contributing)
+[Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Project preflight checks](#project-preflight-checks) · [Project configuration](#project-configuration) · [Shared GPUs and named resources](#shared-gpus-and-named-resources) · [Offline Python dependencies](#offline-python-dependencies) · [Offline Go and Rust builds](#offline-go-and-rust-builds) · [Existing remote checkouts](#existing-remote-checkouts) · [Runs and diagnostics](#runs-and-diagnostics) · [Downloading artifacts](#downloading-artifacts) · [Performance experiments](#performance-experiments) · [Codex and Pi](#codex-and-pi) · [Contributing](#contributing)
 
 ## Requirements
 
@@ -47,7 +47,7 @@ sudo apt-get install openssh-server bash rsync coreutils findutils util-linux
 
 `coreutils` supplies `nohup`, `sha256sum`, `stat`, and `dd`. `findutils` supplies GNU `find`, and `util-linux` supplies `flock`. The SSH user needs read access to `/proc` and write access to a run directory on a filesystem that supports file locks and atomic directory renames. Install any Git tools, Python environments, GPU drivers, or model servers that your tasks use.
 
-Source uploads need rsync with `--from0` and `--copy-dest` on both ends. After creating `runrelay.json`, use `runrelay doctor` to check SSH and the remote tools. It also tests rsync for upload tasks and checks directory access for `remote_cwd` tasks. [Quick start](#quick-start)
+Source uploads need rsync with `--from0` and `--copy-dest` on both ends. After creating `runrelay.json`, run `runrelay doctor` for the [project preflight checks](#project-preflight-checks).
 
 ## Installation
 
@@ -106,6 +106,17 @@ runrelay run smoke
 ```
 
 The CLI now exits with code `7`. Standard error shows `Expected ready, got <pending>` and the local diagnostics directory. Open `output.log` there for the full run output.
+
+## Project preflight checks
+
+Run `runrelay doctor` to check all tasks before the first run or after changing the host, tasks, or environment. Use `runrelay doctor unit` to check one task. Task-specific checks use only that task's source mode, directories, virtual environment, and resource declarations. Both forms check the SSH host, remote tools, and run storage. Use `runrelay doctor --help` for the checklist in your terminal.
+
+The report shows each selected task's source mode, remote working directory, and effective virtual environment. For rsync snapshots and Git worktrees, `<run_id>` marks the directory that a later run will allocate. Each check performed is marked `[PASS]` or `[FAIL]`. A failed check makes the command exit with code 1.
+
+- **Project configuration.** Validates task settings such as commands, working directories, and environment variables. For upload tasks, it builds the source file list from `include` and checks that a configured `cwd` contains selected files.
+- **SSH and Linux tools.** Checks for the local SSH client and opens a non-interactive session. It checks the remote tools used to run tasks, record results, and retrieve diagnostics, including Bash, GNU utilities, `flock`, and access to `/proc`.
+- **Source preparation.** For uploads, runs an rsync dry run with `--from0` and `--copy-dest` on both ends. For `remote_cwd` or `remote_basis`, checks that the remote directory can be entered. For `git_worktree`, checks that the remote repository has the local `HEAD` commit.
+- **Storage and task environment.** Checks permissions for remote run storage and its `.history` directory, and verifies that `bin/python` is executable in the virtual environments selected by the tasks. If tasks declare named resources, it checks access to the resource registry and that the registry enforces exclusive locking.
 
 ## Project configuration
 
@@ -325,6 +336,32 @@ To add the same task to an existing `runrelay.json`, place this entry under `tas
 `remote_cwd` takes an absolute Linux path. RunRelay skips the source upload and runs the command against the live directory, including any uncommitted changes already on the server. The task still gets its own run ID, log, diagnostics, and artifacts under `remote_root`. A project can mix these tasks with tasks that upload `include` files and use a snapshot-relative `cwd`.
 
 `inspect` records the remote path. The shared directory may change between runs, so `compare` reports an inconclusive verdict for these runs and `experiment` requires snapshot-based tasks.
+
+### Reuse files from a remote directory
+
+Add `remote_basis` to an upload task to let rsync use an existing remote directory when building the run snapshot, including on the first run. The reference can be a Git checkout or any directory with the same layout as the local project. RunRelay compares file contents and copies matching files on the server. The local `include` list still controls which files go into the snapshot, and `cwd` is relative to that snapshot. Keep the reference directory stable during transfer. RunRelay also checks its latest saved upload snapshot when available.
+
+```sh
+runrelay init --host build-box --name unit --remote-basis /srv/git/app \
+  --include services/api/ --cwd services/api --command 'python -m pytest -q'
+runrelay run unit
+```
+
+### Create a Git worktree for each run
+
+Use `git_worktree` when the task needs Git metadata or you want to transfer a Git patch. The configuration must be at the local Git repository root. RunRelay creates a detached worktree from the exact local `HEAD` commit in the remote repository, then sends and applies a binary-capable patch. The SSH account needs write access to the remote repository's worktree metadata. Both ends need Git 2.30 or newer. Make the local commit available on the server before submitting if it only exists locally.
+
+```sh
+runrelay init --host build-box --name unit --git-worktree /srv/git/app \
+  --cwd services/api --command 'python -m pytest -q'
+runrelay doctor
+runrelay files unit
+runrelay run unit
+```
+
+The patch captures the local working tree's staged and unstaged edits, deletions and new files Git does not ignore. New files explicitly added to the local index also travel with the patch. `runrelay files TASK` lists paths in the patch, including deletions. This mode uses the entire Git tree and skips rsync and `include`. Git submodules and nested repositories are unsupported. The original remote checkout can keep its branch and local edits. The per-run worktree stays at `<remote_root>/<project>/<run_id>/src` and `inspect` records the base commit, patch digest and file hashes. To discard the worktree, remove that path through `git -C /srv/git/app worktree remove --force <absolute-run-src>` once the run has finished.
+
+Set at most one of `remote_cwd`, `remote_basis` and `git_worktree` per task. A project can mix tasks that use different modes.
 
 ## Runs and diagnostics
 

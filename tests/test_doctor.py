@@ -40,9 +40,9 @@ if read -r unused; then exit 1; fi
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
-    def doctor(self):
+    def doctor(self, *args):
         (self.root / "runrelay.json").write_text(json.dumps(self.config))
-        return subprocess.run([sys.executable, str(CLI), "doctor"], cwd=self.root,
+        return subprocess.run([sys.executable, str(CLI), "doctor", *args], cwd=self.root,
                               env={**os.environ, "PATH": str(self.local) + ":" + os.environ["PATH"]},
                               text=True, capture_output=True)
 
@@ -50,6 +50,11 @@ if read -r unused; then exit 1; fi
         self.config["env"] = {"PATH": "/task-only"}
         result = self.doctor()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Source mode: rsync snapshot", result.stdout)
+        self.assertIn('Remote working directory: "./.runrelay/demo/<run_id>/src"', result.stdout)
+        self.assertIn("Virtual environment: none", result.stdout)
+        self.assertIn("[PASS] Local rsync", result.stdout)
+        self.assertIn("[PASS] Remote rsync", result.stdout)
 
     def test_rsync_option_rejection_is_attributed_to_correct_endpoint(self):
         for location, label in ((self.remote, "Remote"), (self.local, "Local")):
@@ -74,6 +79,59 @@ if read -r unused; then exit 1; fi
         result = self.doctor()
         self.assertNotEqual(0, result.returncode)
         self.assertIn("BatchMode", result.stderr)
+        self.assertIn("[FAIL] SSH login to test-gpu", result.stdout)
+        self.assertNotIn("[PASS] Remote Linux tools", result.stdout)
+
+    def test_selected_task_skips_other_source_modes_and_environments(self):
+        self.executable(self.local, "rsync", "exit 1")
+        self.executable(self.remote, "rsync", "exit 1")
+        venv = self.remote / "unit venv"
+        (venv / "bin").mkdir(parents=True)
+        self.executable(venv / "bin", "python", "exit 0")
+        self.config["venv"] = str(self.root / "missing venv")
+        self.config["tasks"].update({
+            "unit": {"remote_cwd": str(self.remote), "venv": str(venv), "command": "true"},
+            "worktree": {"git_worktree": str(self.root / "missing repo"), "command": "true"},
+            "remote": {"remote_cwd": str(self.root / "missing checkout"), "command": "true"},
+        })
+        result = self.doctor("unit")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("task unit", result.stdout)
+        self.assertIn("Source mode: remote_cwd", result.stdout)
+        self.assertIn(f'Remote working directory: "{self.remote}"', result.stdout)
+        self.assertIn(f'Virtual environment: "{venv}"', result.stdout)
+        self.assertIn(f'[PASS] Remote directory "{self.remote}"', result.stdout)
+        self.assertIn(f'[PASS] Virtual environment "{venv}"', result.stdout)
+        self.assertNotIn("rsync", result.stdout)
+        self.assertIn("Local rsync failed", self.doctor("test").stderr)
+        subprocess.run(["git", "-c", "user.name=RunRelay Test", "-c", "user.email=test@example.invalid",
+                        "commit", "--allow-empty", "-qm", "base"], cwd=self.root, check=True)
+        self.assertIn("Local rsync failed", self.doctor().stderr)
+        (venv / "bin/python").unlink()
+        self.config["tasks"]["unit"]["remote_cwd"] = str(self.root / "missing checkout")
+        failed = self.doctor("unit")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn('[FAIL] Remote directory "', failed.stdout)
+        self.assertIn(f'[FAIL] Virtual environment "{venv}"', failed.stdout)
+        self.assertIn("[PASS] Remote run storage and history", failed.stdout)
+        self.assertIn(f"Invalid venv: {venv}", failed.stderr)
+
+    def test_unknown_task_is_reported_before_ssh(self):
+        self.executable(self.local, "ssh", 'echo "Unexpected SSH call" >&2\nexit 1')
+        result = self.doctor("unknown")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Unknown task: unknown", result.stderr)
+        self.assertNotIn("Unexpected SSH call", result.stderr)
+
+    def test_report_distinguishes_snapshot_path_from_remote_reference(self):
+        basis = self.remote / "team's checkout"
+        basis.mkdir()
+        self.config["tasks"]["test"] = {"remote_basis": str(basis), "command": "true"}
+        result = self.doctor("test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'Remote reference directory: "{basis}"', result.stdout)
+        self.assertIn('Remote working directory: "./.runrelay/demo/<run_id>/src"', result.stdout)
+        self.assertIn(f'[PASS] Remote directory "{basis}"', result.stdout)
 
 
 if __name__ == "__main__":

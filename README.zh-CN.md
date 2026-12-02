@@ -8,7 +8,7 @@ RunRelay 让你在 macOS 或 Linux 上编辑代码，用一条命令把选定的
 
 每次新运行都有独立的源码目录和运行 ID。本地改动可以直接验证，无需先提交或推送到 Git。服务器通过 SSH 接收文件和命令，无需常驻 RunRelay 服务；任务依赖、模型及数据可以预先放在内网。普通 Bash 脚本即可接入；仓库也提供一个完整的 vLLM 压测与 Perfetto 分析示例。[示例说明](examples/vllm/README.md)
 
-[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目配置](#项目配置) · [共享 GPU 与命名资源](#共享-gpu-与命名资源) · [Python 离线依赖包](#python-离线依赖包) · [Go 和 Rust 离线构建](#go-和-rust-离线构建) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
+[安装依赖](#安装依赖) · [安装 RunRelay](#安装) · [快速开始](#快速开始) · [项目运行前检查](#项目运行前检查) · [项目配置](#项目配置) · [共享 GPU 与命名资源](#共享-gpu-与命名资源) · [Python 离线依赖包](#python-离线依赖包) · [Go 和 Rust 离线构建](#go-和-rust-离线构建) · [复用远端已有仓库](#复用远端已有仓库) · [运行与诊断](#运行与诊断) · [按需下载产物](#按需下载产物) · [性能实验](#性能实验) · [Codex 与 Pi](#codex-与-pi) · [参与开发](#参与开发)
 
 ## 安装依赖
 
@@ -47,7 +47,7 @@ sudo apt-get install openssh-server bash rsync coreutils findutils util-linux
 
 `coreutils` 提供 `nohup`、`sha256sum`、`stat` 和 `dd`，`findutils` 提供 GNU `find`，`util-linux` 提供 `flock`。远端账号还需能读取 Linux 的 `/proc`，并能写入支持文件锁和目录原子重命名的运行目录。远端 Git、Python 环境、GPU 驱动及 vLLM 等依赖按项目任务准备。
 
-上传源码时，两端的 rsync 都需要支持 `--from0` 和 `--copy-dest`。生成 `runrelay.json` 后，运行 `runrelay doctor` 检查 SSH 登录和远端工具。它也会验证上传任务所需的 rsync 参数，以及 `remote_cwd` 任务的目录访问权限。[快速开始](#快速开始)
+上传源码时，两端的 rsync 都需要支持 `--from0` 和 `--copy-dest`。生成 `runrelay.json` 后，用 `runrelay doctor` 执行[项目运行前检查](#项目运行前检查)。
 
 ## 安装
 
@@ -104,6 +104,17 @@ runrelay run smoke
 ```
 
 这次 CLI 返回退出码 `7`，标准错误中会出现 `Expected ready, got <pending>` 和本机诊断目录。打开其中的 `output.log` 可查看完整输出。
+
+## 项目运行前检查
+
+首次运行项目，或更改主机、任务或运行环境后，可用 `runrelay doctor` 检查全部任务。用 `runrelay doctor unit` 时，源码方式、目录、虚拟环境和资源配置只检查 `unit` 任务。两种用法都会检查 SSH、远端工具和运行存储。在终端用 `runrelay doctor --help` 查看检查清单。
+
+报告会列出每个选中任务的源码方式、远端工作目录和实际使用的虚拟环境。对 rsync 快照和 Git worktree，路径里的 `<run_id>` 表示正式启动时分配的运行 ID。每个实际执行的检查标为 `[PASS]` 或 `[FAIL]`，有检查失败时命令返回退出码 1。
+
+- **项目配置**。校验命令、工作目录和环境变量等任务配置。对上传任务，按 `include` 生成源码清单，并检查指定的 `cwd` 下是否有选中的文件。
+- **SSH 与 Linux 工具**。检查本地 SSH 客户端并尝试非交互登录。在远端检查执行任务、记录结果和取回诊断所需的 Bash、GNU 工具、`flock` 和 `/proc` 访问权限。
+- **源码准备**。对上传任务，在两端用 `--from0` 和 `--copy-dest` 试跑 rsync。对 `remote_cwd` 和 `remote_basis`，检查远端目录能否进入。对 `git_worktree`，检查远端仓库是否已有本地 `HEAD` 对应的提交。
+- **存储与任务环境**。检查远端运行存储和 `.history` 目录的权限，以及任务选用的虚拟环境中的 `bin/python` 是否可执行。如果任务声明了命名资源，还会检查资源登记目录能否访问，以及独占锁是否有效。
 
 ## 项目配置
 
@@ -323,6 +334,32 @@ runrelay run unit
 `remote_cwd` 接受 Linux 绝对路径。RunRelay 跳过源码上传，任务直接读取远端目录当前的内容，包括服务器上的未提交改动。每次运行仍有独立的运行 ID，日志、诊断和产物保存在 `remote_root` 下。同一项目也可以保留使用 `include` 上传源码、通过 `cwd` 进入快照内子目录的任务。
 
 `inspect` 会记录远端路径。共享目录可能在两次运行之间变化，因此 `compare` 会将此类比较标为 `inconclusive`。`experiment` 需要使用源码快照的任务。
+
+### 用远端目录减少源码上传
+
+在上传任务里设置 `remote_basis`，首次运行也能利用远端已有文件。参考目录可以是 Git 检出，也可以是与本地项目布局相同的普通目录。rsync 比较内容并在服务器上复制相同的文件。本地 `include` 仍决定新快照包含哪些文件，`cwd` 相对于新快照。参考目录在传输期间应保持稳定。服务器上已有 RunRelay 上传快照时，也会检查最近一次快照。
+
+```sh
+runrelay init --host build-box --name unit --remote-basis /srv/git/app \
+  --include services/api/ --cwd services/api --command 'python -m pytest -q'
+runrelay run unit
+```
+
+### 用 Git worktree 验证本地改动
+
+任务需要 Git 元数据，或希望只传 Git 补丁时，用 `git_worktree` 指向远端仓库。项目配置应位于本地 Git 仓库根目录。RunRelay 用本地 `HEAD` 的精确提交创建独立的 detached worktree，再传输并应用能包含二进制改动的补丁。SSH 账号需要能写入远端仓库的 worktree 元数据，两端需要 Git 2.30 或以上。如果提交只在本地存在，先让该提交在远端仓库可用。
+
+```sh
+runrelay init --host build-box --name unit --git-worktree /srv/git/app \
+  --cwd services/api --command 'python -m pytest -q'
+runrelay doctor
+runrelay files unit
+runrelay run unit
+```
+
+补丁包含暂存和未暂存的最终文件内容、删除，以及未忽略的新文件。显式加入本地索引的新文件也会进入补丁。`runrelay files TASK` 列出补丁涉及的路径，包括删除项。这个模式以整个 Git 工作树为范围，跳过 `include` 和 rsync，暂不支持子模块和嵌套仓库。原远端检出的分支和未提交改动保留。每次运行的 worktree 位于 `<remote_root>/<project>/<run_id>/src`，`inspect` 会记录基准提交、补丁摘要和文件哈希。运行结束后，可以用 `git -C /srv/git/app worktree remove --force <本次运行的绝对src路径>` 清理该 worktree。
+
+同一任务最多设置 `remote_cwd`、`remote_basis`、`git_worktree` 中的一项，同一项目可以混用这些模式。
 
 ## 运行与诊断
 

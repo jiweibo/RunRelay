@@ -12,7 +12,20 @@ Use the client's shell in the project the user wants to test. RunRelay uploads s
 1. Run `runrelay --version`. If the CLI is missing from PATH, check `~/.local/bin/runrelay` or the user's configured installation directory.
 2. Read the configuration selected with `--config`, or read `runrelay.json` in the current directory. If neither an explicit path nor `runrelay.json` is present, read `.runrelay.json` in the same directory. Match the request to an actual key in `tasks`. Inspect its command, working directory, SSH host, virtual environment and include paths. If the request already contains a run ID, go directly to **Resume or diagnose**.
 3. If setup is part of the request and the project has no configuration, use its existing entry point. For example, given SSH alias `build-box` and project script `scripts/check.sh`, use `runrelay init --host build-box --name check --script scripts/check.sh --include src/`. Choose includes for the actual project. For a pre-existing server checkout, use `--remote-cwd /absolute/path --command COMMAND`. Obtain the SSH alias from project or user context.
-4. Before upload, run `runrelay files` and check that it includes the edited code, scripts and test inputs intended for that SSH host. Use `runrelay doctor` for first use, configuration changes or transport problems. Keep any global options before the subcommand, e.g. `runrelay --config service/runrelay.json --host build-box doctor`. Reuse the same config, host and remote root for every command concerning that run.
+4. Before upload, run `runrelay files` and check that it includes the edited code, scripts and test inputs intended for that SSH host. Run `runrelay doctor` for the project preflight checks on first use, after configuration changes or when diagnosing transport problems. Keep any global options before the subcommand, e.g. `runrelay --config service/runrelay.json --host build-box doctor`. Reuse the same config, host and remote root for every command concerning that run.
+
+## Project preflight checks
+
+Use `runrelay doctor TASK` to check the selected task’s source mode, directories, virtual environment and resource declarations. Omit `TASK` to check all tasks. Both forms check SSH, remote tools and run storage. Read the effective source mode, remote working directory and virtual environment from the report, and inspect the `[PASS]` and `[FAIL]` rows. Use `runrelay doctor --help` to see the checklist.
+
+- Validates tasks and their settings. For upload tasks, it builds the file list from `include` and checks that the snapshot `cwd` contains selected files.
+- Checks the local SSH client, non-interactive login, and the remote Linux tools and `/proc` access used by the runner and diagnostics.
+- Runs local and remote rsync dry runs with `--from0` and `--copy-dest` for upload tasks. Checks access to `remote_cwd` and `remote_basis` when set. For `git_worktree`, checks that the remote repository contains the local `HEAD` commit.
+- Checks remote run storage and `.history` permissions, and whether `bin/python` is executable in each selected virtual environment. For tasks with named resources, it checks the resource registry and exclusive locking.
+
+## Use an existing remote checkout
+
+Leave `remote_cwd` for tasks that run the server's existing files. To validate local changes, use an upload task with `include` and `cwd`. Set `remote_basis` to an absolute, stable remote reference directory when matching files can be copied there during rsync. Use `git_worktree` with an absolute Git repository path when the task needs Git metadata. The SSH host must already have the exact local `HEAD`. RunRelay creates a detached per-run worktree and applies the local patch, including unignored new files and deletions. Use `runrelay files TASK` to preview affected paths, and `runrelay doctor TASK` to verify the server has the commit. Check `inspect` for the base commit, patch digest and file inventory.
 
 ## Install Python dependencies offline
 
